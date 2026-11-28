@@ -143,23 +143,34 @@ while IFS= read -r spec; do
   fi
 
   (cd "$working_dir" && MSYS2_ARG_CONV_EXCL='*' exec "$executable" "${args[@]}") >/dev/null 2>&1 &
-  started_pid=$!
-  ready_request=$(jq -cn --argjson spec "$spec" --argjson pid "$started_pid" '{spec:$spec,pid:$pid}')
+  started_pid=''
+  started_created=''
   ready=0
   for _ in {1..80}; do
-    helper kubectl-forward-ready <<< "$ready_request"
-    ready_status=$?
-    if (( ready_status == 0 )); then
-      ready=1
-      break
-    elif (( ready_status > 1 )); then
+    identity=$(helper kubectl-forward-find <<< "$spec")
+    identity_status=$?
+    if (( identity_status == 0 )); then
+      started_pid=$(jq -r '.pid' <<< "$identity")
+      started_created=$(jq -r '.createTime' <<< "$identity")
+      ready_request=$(jq -cn --argjson spec "$spec" --argjson pid "$started_pid" --argjson created "$started_created" '{spec:$spec,pid:$pid,createTime:$created}')
+      helper kubectl-forward-ready <<< "$ready_request"
+      ready_status=$?
+      if (( ready_status == 0 )); then
+        ready=1
+        break
+      elif (( ready_status > 1 )); then
+        break
+      fi
+    elif (( identity_status > 1 )); then
       break
     fi
     sleep 0.1
   done
   if (( ready == 0 )); then
-    stop_request=$(jq -cn --argjson spec "$spec" --argjson pid "$started_pid" '{spec:$spec,pid:$pid}')
-    helper kubectl-forward-stop <<< "$stop_request" >/dev/null 2>&1
+    if [[ -n "$started_pid" && -n "$started_created" ]]; then
+      stop_request=$(jq -cn --argjson spec "$spec" --argjson pid "$started_pid" --argjson created "$started_created" '{spec:$spec,pid:$pid,createTime:$created}')
+      helper kubectl-forward-stop <<< "$stop_request" >/dev/null 2>&1
+    fi
     printf 'The restarted forward on local port %s did not become healthy.\n' "$local_port"
     exit 2
   fi

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strconv"
 
 	"github.com/shirou/gopsutil/v4/process"
@@ -14,6 +15,11 @@ type jobForwardHelperRequest struct {
 	Spec       portForwardSpec `json:"spec"`
 	PID        int32           `json:"pid"`
 	CreateTime int64           `json:"createTime,omitempty"`
+}
+
+type jobForwardHelperIdentity struct {
+	PID        int32 `json:"pid"`
+	CreateTime int64 `json:"createTime"`
 }
 
 func runJobHelperCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (handled bool, exitCode int) {
@@ -70,6 +76,40 @@ func runJobHelperCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (
 		}
 		if len(owners) != 0 {
 			return true, 1
+		}
+		return true, 0
+	case "kubectl-forward-find":
+		if len(args) != 2 {
+			fmt.Fprintln(stderr, "usage: nala-ctrl internal job kubectl-forward-find")
+			return true, 2
+		}
+		var request jobForwardHelperRequest
+		if err := decodeJobForwardHelperRequest(stdin, &request); err != nil {
+			fmt.Fprintln(stderr, "port-forward request is invalid")
+			return true, 2
+		}
+		if !safeStoredPortForward(request.Spec) {
+			fmt.Fprintln(stderr, "port-forward definition is unsafe")
+			return true, 2
+		}
+		forwards, _ := (&JobScheduler{}).discoverKubectlPortForwards()
+		var matches []livePortForward
+		for _, forward := range forwards {
+			if reflect.DeepEqual(forward.Spec, request.Spec) && portForwardIdentityMatches(forward) {
+				matches = append(matches, forward)
+			}
+		}
+		if len(matches) == 0 {
+			return true, 1
+		}
+		if len(matches) != 1 {
+			fmt.Fprintln(stderr, "port-forward process identity is ambiguous")
+			return true, 2
+		}
+		identity := jobForwardHelperIdentity{PID: matches[0].PID, CreateTime: matches[0].CreateTime}
+		if err := json.NewEncoder(stdout).Encode(identity); err != nil {
+			fmt.Fprintln(stderr, "port-forward process identity could not be returned")
+			return true, 2
 		}
 		return true, 0
 	case "kubectl-forward-ready":
