@@ -1,17 +1,13 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -35,14 +31,16 @@ type portForwardSpec struct {
 }
 
 type livePortForward struct {
-	Spec       portForwardSpec
-	PID        int32
-	CreateTime int64
+	Spec       portForwardSpec `json:"spec"`
+	PID        int32           `json:"pid"`
+	CreateTime int64           `json:"createTime"`
 }
 
 type managedForward struct {
-	cmd  *exec.Cmd
-	done chan struct{}
+	spec       portForwardSpec
+	pid        int32
+	createTime int64
+	done       chan struct{}
 }
 
 func parseKubectlPortForward(executable string, args []string, workingDir string) (portForwardSpec, error) {
@@ -284,110 +282,6 @@ func dedupeJobOutput(lines []string) []string {
 	return result
 }
 
-func (s *JobScheduler) runMinikubePortForwardCheck(ctx context.Context) (string, string, []string) {
-	live, issues := s.discoverKubectlPortForwards()
-	if len(issues) > 0 {
-		return jobStatusFailed, "At least one port-forward could not be checked safely; no ambiguous process was changed.", issues
-	}
-	s.mu.Lock()
-	job := s.findJobLocked("minikube-port-forwards")
-	if job == nil {
-		s.mu.Unlock()
-		return jobStatusFailed, "The Minikube port-forward job is unavailable.", []string{"The local job definition could not be loaded."}
-	}
-	byID := make(map[string]portForwardSpec, len(job.ForwardSpecs)+len(live))
-	byPort := make(map[int]string, len(job.ForwardSpecs)+len(live))
-	for _, spec := range job.ForwardSpecs {
-		byID[spec.ID] = spec
-		byPort[spec.LocalPort] = spec.ID
-	}
-	for _, forward := range live {
-		if existingID, exists := byPort[forward.Spec.LocalPort]; exists && existingID != forward.Spec.ID {
-			s.mu.Unlock()
-			return jobStatusFailed, "A local port has conflicting saved and running forward mappings; no process was changed.", []string{fmt.Sprintf("Local port %d has a different saved mapping; no process was changed.", forward.Spec.LocalPort)}
-		}
-		byID[forward.Spec.ID] = forward.Spec
-		byPort[forward.Spec.LocalPort] = forward.Spec.ID
-	}
-	job.ForwardSpecs = make([]portForwardSpec, 0, len(byID))
-	for _, spec := range byID {
-		job.ForwardSpecs = append(job.ForwardSpecs, spec)
-	}
-	sort.Slice(job.ForwardSpecs, func(i, j int) bool { return job.ForwardSpecs[i].LocalPort < job.ForwardSpecs[j].LocalPort })
-	if err := writeJobsFile(s.path, s.state); err != nil {
-		s.mu.Unlock()
-		return jobStatusFailed, "The port-forward recovery settings could not be saved.", []string{"Could not save the locally discovered forward mappings."}
-	}
-	specs := append([]portForwardSpec(nil), job.ForwardSpecs...)
-	s.mu.Unlock()
-	if len(specs) == 0 {
-		return jobStatusHealthy, "No eligible kubectl port-forwards are currently configured.", []string{"No kubectl port-forward processes were found."}
-	}
-	var output []string
-	for _, spec := range specs {
-		if ctx.Err() != nil {
-			return jobStatusFailed, "The port-forward check stopped during app shutdown.", append(output, "Port-forward check was interrupted.")
-		}
-		var matches []livePortForward
-		for _, forward := range live {
-			if forward.Spec.ID == spec.ID {
-				matches = append(matches, forward)
-			}
-		}
-		if len(matches) > 1 {
-			return jobStatusFailed, "A saved port-forward has multiple matching processes; no process was changed.", append(output, fmt.Sprintf("Local port %d has multiple matching processes.", spec.LocalPort))
-		}
-		owners, err := findPortOwners(spec.LocalPort)
-		if err != nil {
-			return jobStatusFailed, "The local port owner could not be inspected.", append(output, fmt.Sprintf("Local port %d could not be inspected.", spec.LocalPort))
-		}
-		if len(owners) > 1 {
-			return jobStatusFailed, "A local port has multiple owners; no process was changed.", append(output, fmt.Sprintf("Local port %d has multiple owners.", spec.LocalPort))
-		}
-		var current *livePortForward
-		if len(matches) == 1 {
-			current = &matches[0]
-		}
-		if current != nil && len(owners) == 1 && owners[0].PID != current.PID {
-			return jobStatusFailed, "The configured local port belongs to a different process; it was left untouched.", append(output, fmt.Sprintf("Local port %d belongs to a different process.", spec.LocalPort))
-		}
-		if current == nil && len(owners) > 0 {
-			return jobStatusFailed, "The configured local port belongs to a different process; it was left untouched.", append(output, fmt.Sprintf("Local port %d belongs to a different process.", spec.LocalPort))
-		}
-		if current != nil && len(owners) == 1 && portForwardHealthy(spec) {
-			output = append(output, healthyForwardOutput(spec))
-			continue
-		}
-		if current != nil {
-			if err := s.stopPortForward(*current); err != nil {
-				return jobStatusFailed, "An unhealthy port-forward could not be stopped safely.", append(output, fmt.Sprintf("Local port %d was left untouched because its process identity changed or could not be verified.", spec.LocalPort))
-			}
-		}
-		owners, err = findPortOwners(spec.LocalPort)
-		if err != nil || len(owners) > 0 {
-			return jobStatusFailed, "The local port could not be safely released for recovery.", append(output, fmt.Sprintf("Local port %d is still occupied; no process was started.", spec.LocalPort))
-		}
-		managed, err := s.startPortForward(ctx, spec)
-		if err != nil {
-			return jobStatusFailed, "The port-forward could not be restarted.", append(output, fmt.Sprintf("Could not restart the port-forward on local port %d.", spec.LocalPort))
-		}
-		if err := s.waitPortForwardHealthy(ctx, spec, managed); err != nil {
-			_ = managed.cmd.Process.Kill()
-			select {
-			case <-managed.done:
-			case <-time.After(portForwardStopTimeout):
-			}
-			return jobStatusFailed, "The restarted port-forward did not become healthy.", append(output, fmt.Sprintf("The port-forward on local port %d did not become healthy.", spec.LocalPort))
-		}
-		if spec.RemotePort == mongoWireProtocolPort {
-			output = append(output, fmt.Sprintf("Restarted the port-forward on local port %d and it answered the MongoDB hello handshake.", spec.LocalPort))
-		} else {
-			output = append(output, fmt.Sprintf("Restarted the port-forward on local port %d using its saved mapping.", spec.LocalPort))
-		}
-	}
-	return jobStatusHealthy, "All configured kubectl port-forwards are healthy.", output
-}
-
 func portForwardHealthy(spec portForwardSpec) bool {
 	target := func(address string) string {
 		return net.JoinHostPort(address, strconv.Itoa(spec.LocalPort))
@@ -410,43 +304,6 @@ func portForwardHealthy(spec portForwardSpec) bool {
 	return false
 }
 
-func healthyForwardOutput(spec portForwardSpec) string {
-	if spec.RemotePort == mongoWireProtocolPort {
-		return fmt.Sprintf("127.0.0.1:%d to remote port %d is healthy and answered the MongoDB hello handshake.", spec.LocalPort, spec.RemotePort)
-	}
-	return fmt.Sprintf("127.0.0.1:%d to remote port %d is healthy.", spec.LocalPort, spec.RemotePort)
-}
-
-func (s *JobScheduler) startPortForward(ctx context.Context, spec portForwardSpec) (*managedForward, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if !safeStoredPortForward(spec) {
-		return nil, errors.New("saved port-forward does not pass safety checks")
-	}
-	cmd := exec.Command(spec.Executable, spec.Args...)
-	cmd.Dir = spec.WorkingDir
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	managed := &managedForward{cmd: cmd, done: make(chan struct{})}
-	s.forwardsMu.Lock()
-	s.forwards[spec.ID] = managed
-	s.forwardsMu.Unlock()
-	go func() {
-		_ = cmd.Wait()
-		close(managed.done)
-		s.forwardsMu.Lock()
-		if s.forwards[spec.ID] == managed {
-			delete(s.forwards, spec.ID)
-		}
-		s.forwardsMu.Unlock()
-	}()
-	return managed, nil
-}
-
 func safeStoredPortForward(spec portForwardSpec) bool {
 	if spec.ID == "" || spec.LocalPort < 1 || spec.LocalPort > 65535 || spec.RemotePort < 1 || spec.RemotePort > 65535 || spec.Executable == "" || spec.WorkingDir == "" {
 		return false
@@ -467,33 +324,6 @@ func safeStoredPortForward(spec portForwardSpec) bool {
 	return true
 }
 
-func (s *JobScheduler) waitPortForwardHealthy(ctx context.Context, spec portForwardSpec, managed *managedForward) error {
-	deadline := time.NewTimer(portForwardReadyTimeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if portForwardHealthy(spec) {
-			owners, err := findPortOwners(spec.LocalPort)
-			if err == nil && len(owners) == 1 && int(owners[0].PID) == managed.cmd.Process.Pid {
-				return nil
-			}
-			if err == nil && len(owners) > 0 && int(owners[0].PID) != managed.cmd.Process.Pid {
-				return errors.New("another process owns the local port")
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-managed.done:
-			return errors.New("kubectl exited before the forward became healthy")
-		case <-deadline.C:
-			return errors.New("port-forward readiness timed out")
-		case <-ticker.C:
-		}
-	}
-}
-
 func (s *JobScheduler) stopPortForward(forward livePortForward) error {
 	if !portForwardIdentityMatches(forward) {
 		return errors.New("port-forward process identity changed")
@@ -502,11 +332,20 @@ func (s *JobScheduler) stopPortForward(forward livePortForward) error {
 	managed := s.forwards[forward.Spec.ID]
 	s.forwardsMu.Unlock()
 	if managed != nil {
-		if int32(managed.cmd.Process.Pid) != forward.PID {
+		if managed.pid != forward.PID || managed.createTime != forward.CreateTime {
 			return errors.New("managed port-forward process changed")
 		}
-		if err := managed.cmd.Process.Kill(); err != nil {
-			return err
+		if portForwardIdentityMatches(livePortForward{Spec: managed.spec, PID: managed.pid, CreateTime: managed.createTime}) {
+			proc, err := process.NewProcess(managed.pid)
+			if err != nil {
+				return err
+			}
+			if !portForwardIdentityMatches(forward) {
+				return errors.New("port-forward process identity changed")
+			}
+			if err := proc.Kill(); err != nil {
+				return err
+			}
 		}
 		select {
 		case <-managed.done:
@@ -547,6 +386,10 @@ func portForwardIdentityMatches(forward livePortForward) bool {
 	if err != nil || !sameProcessPath(executable, forward.Spec.Executable) {
 		return false
 	}
+	workingDir, err := proc.Cwd()
+	if err != nil || !sameProcessPath(workingDir, forward.Spec.WorkingDir) {
+		return false
+	}
 	args, err := proc.CmdlineSlice()
 	if err != nil || len(args) == 0 {
 		return false
@@ -577,8 +420,10 @@ func (s *JobScheduler) stopManagedForwards() {
 	}
 	s.forwardsMu.Unlock()
 	for _, managed := range forwards {
-		if managed.cmd.Process != nil {
-			_ = managed.cmd.Process.Kill()
+		if portForwardIdentityMatches(livePortForward{Spec: managed.spec, PID: managed.pid, CreateTime: managed.createTime}) {
+			if proc, err := process.NewProcess(managed.pid); err == nil && processIdentityMatches(managed.pid, managed.createTime) {
+				_ = proc.Kill()
+			}
 		}
 	}
 	for _, managed := range forwards {
@@ -587,4 +432,37 @@ func (s *JobScheduler) stopManagedForwards() {
 		case <-time.After(portForwardStopTimeout):
 		}
 	}
+}
+
+func (s *JobScheduler) trackManagedForward(forward livePortForward) {
+	if !portForwardIdentityMatches(forward) {
+		return
+	}
+	s.forwardsMu.Lock()
+	if existing := s.forwards[forward.Spec.ID]; existing != nil {
+		if existing.pid == forward.PID && existing.createTime == forward.CreateTime {
+			s.forwardsMu.Unlock()
+			return
+		}
+		if processIdentityMatches(existing.pid, existing.createTime) {
+			s.forwardsMu.Unlock()
+			return
+		}
+	}
+	managed := &managedForward{spec: forward.Spec, pid: forward.PID, createTime: forward.CreateTime, done: make(chan struct{})}
+	s.forwards[forward.Spec.ID] = managed
+	s.forwardsMu.Unlock()
+	go func() {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for processIdentityMatches(managed.pid, managed.createTime) {
+			<-ticker.C
+		}
+		close(managed.done)
+		s.forwardsMu.Lock()
+		if s.forwards[forward.Spec.ID] == managed {
+			delete(s.forwards, forward.Spec.ID)
+		}
+		s.forwardsMu.Unlock()
+	}()
 }

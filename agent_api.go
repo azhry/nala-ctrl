@@ -83,7 +83,19 @@ type agentAPIErrorDetail struct {
 }
 
 func runHeadlessCLI(args []string, stdout, stderr io.Writer) (handled bool, exitCode int) {
-	if len(args) == 0 || args[0] != "api" {
+	if len(args) == 0 {
+		return false, 0
+	}
+	if args[0] == "internal" {
+		if len(args) > 1 {
+			if handled, exitCode := runJobHelperCLI(args[1:], os.Stdin, stdout, stderr); handled {
+				return true, exitCode
+			}
+		}
+		fmt.Fprintln(stderr, "unsupported internal command")
+		return true, 2
+	}
+	if args[0] != "api" {
 		return false, 0
 	}
 	if len(args) < 2 {

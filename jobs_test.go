@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -148,8 +149,61 @@ func TestManualJobRunIsPersistedWithoutAdvancingSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(output, []string{"GET /healthz returned HTTP 204."}) {
+	if !reflect.DeepEqual(output, []string{"GET /healthz returned HTTP 204 for nala-labs."}) {
 		t.Fatalf("manual run output = %v", output)
+	}
+}
+
+func TestManualJobRunExecutesSavedEditedBashSource(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("Bash is unavailable on PATH")
+	}
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	now := time.Now()
+	scheduler := seedTestScheduler(t, path, now)
+	scheduler.mu.Lock()
+	for i := range scheduler.state.Jobs {
+		scheduler.state.Jobs[i].Enabled = false
+		scheduler.state.Jobs[i].NextRunAt = now.Add(24 * time.Hour)
+	}
+	if err := writeJobsFile(path, scheduler.state); err != nil {
+		scheduler.mu.Unlock()
+		t.Fatal(err)
+	}
+	scheduler.mu.Unlock()
+
+	schedule := JobSchedule{IntervalMinutes: 30, OffsetMinutes: 0}
+	created, err := scheduler.CreateJob(JobDefinitionInput{
+		Name: "Editable Bash", Script: "printf 'original source\\n'", Enabled: false, Schedule: schedule,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer scheduler.Stop()
+
+	updated, err := scheduler.UpdateJob(created.ID, JobDefinitionInput{
+		Name: created.Name, Description: created.Description,
+		Script: "printf 'AZH-570 edited script executed\\n'", Enabled: false, Schedule: created.Schedule,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := scheduler.RunJobNow(updated.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != jobStatusHealthy || run.ExitCode == nil || *run.ExitCode != 0 {
+		t.Fatalf("edited source run = %#v, want healthy exit 0", run)
+	}
+	output, err := scheduler.GetJobRunLog(updated.ID, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(output, []string{"AZH-570 edited script executed"}) {
+		t.Fatalf("edited source output = %v", output)
 	}
 }
 
@@ -308,7 +362,7 @@ func TestParseKubectlPortForwardRequiresOneLoopbackMapping(t *testing.T) {
 	}
 }
 
-func TestProjectHealthCheckUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
+func TestProjectHealthScriptUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		statusCode int
@@ -318,6 +372,9 @@ func TestProjectHealthCheckUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
 		{name: "failure", statusCode: http.StatusServiceUnavailable, wantStatus: jobStatusUnhealthy},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if _, err := exec.LookPath("bash"); err != nil {
+				t.Skip("Bash is unavailable on PATH")
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 				if request.URL.Path != "/healthz" {
 					t.Errorf("health path = %q, want /healthz", request.URL.Path)
@@ -340,12 +397,13 @@ func TestProjectHealthCheckUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 			scheduler := newJobScheduler(manager, filepath.Join(t.TempDir(), "jobs.json"), nil)
-			status, _, output := scheduler.runProjectHealthCheck(context.Background(), "nala-labs")
-			if status != test.wantStatus {
-				t.Fatalf("health status = %q, want %q", status, test.wantStatus)
+			environment := scheduler.jobScriptEnvironment("health-nala-labs", "Nala Labs health")
+			result := runJobScript(context.Background(), embeddedStarterJobScript("health-nala-labs.sh"), environment)
+			if result.status != test.wantStatus {
+				t.Fatalf("health status = %q, want %q; summary=%q output=%v", result.status, test.wantStatus, result.summary, result.output)
 			}
-			if strings.Contains(strings.Join(output, "\n"), "private response body") {
-				t.Fatalf("health check exposed the response body: %v", output)
+			if strings.Contains(strings.Join(result.output, "\n"), "private response body") {
+				t.Fatalf("health check exposed the response body: %v", result.output)
 			}
 		})
 	}

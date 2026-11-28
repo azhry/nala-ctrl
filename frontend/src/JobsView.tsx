@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { CreateJob, DeleteJob, GetJobs, GetJobRunLog, GetJobRuns, RunJobNow, UpdateJob } from '../wailsjs/go/main/ProjectManager';
 import { main as wailsMain } from '../wailsjs/go/models';
 import { Icon } from './icons';
-import type { Job, JobDefinitionInput, JobKind, JobRun, JobRunStatus, JobSchedule } from './types';
+import type { Job, JobDefinitionInput, JobRun, JobRunStatus, JobSchedule } from './types';
 import './JobsView.css';
 
 const jobsRefreshInterval = 15_000;
@@ -34,7 +34,7 @@ function formatInterval(schedule: JobSchedule): string {
 }
 
 type JobRunBinding = Omit<JobRun, 'status'> & { status: string };
-type JobBinding = Omit<Job, 'kind' | 'lastRun'> & { kind: string; lastRun?: JobRunBinding };
+type JobBinding = Omit<Job, 'lastRun'> & { lastRun?: JobRunBinding };
 type ManualRunMessage = { kind: 'status' | 'error'; text: string };
 type JobEditorMode = 'create' | 'edit' | null;
 type JobDraft = Omit<JobDefinitionInput, 'schedule'> & {
@@ -42,18 +42,11 @@ type JobDraft = Omit<JobDefinitionInput, 'schedule'> & {
   offsetMinutes: string;
 };
 
-const jobKindOptions: ReadonlyArray<{ value: JobKind; label: string; help: string }> = [
-  { value: 'project-health', label: 'Project health check', help: 'Checks the configured backend for a loaded project.' },
-  { value: 'minikube-port-forwards', label: 'Minikube port forwards', help: 'Checks and safely recovers supported local port forwards.' },
-  { value: 'openchamber-free-usage', label: 'OpenChamber free usage', help: 'Checks free usage with a project-scoped scheduled session.' },
-];
-
 function emptyJobDraft(): JobDraft {
   return {
     name: '',
     description: '',
-    kind: 'project-health',
-    projectName: '',
+    script: '',
     enabled: true,
     intervalMinutes: '60',
     offsetMinutes: '0',
@@ -64,29 +57,23 @@ function draftFromJob(job: Job): JobDraft {
   return {
     name: job.name,
     description: job.description,
-    kind: job.kind,
-    projectName: job.projectName ?? '',
+    script: job.script,
     enabled: job.enabled,
     intervalMinutes: String(job.schedule.intervalMinutes),
     offsetMinutes: String(job.schedule.offsetMinutes),
   };
 }
 
-function jobKindLabel(kind: JobKind): string {
-  return jobKindOptions.find((option) => option.value === kind)?.label ?? kind;
-}
-
 function definitionFromDraft(draft: JobDraft): JobDefinitionInput {
   const name = draft.name.trim();
   const description = draft.description.trim();
-  const projectName = draft.kind === 'project-health' ? draft.projectName.trim() : '';
+  const script = draft.script;
   const intervalMinutes = Number(draft.intervalMinutes);
   const offsetMinutes = Number(draft.offsetMinutes);
   if (!name) throw new Error('A job name is required.');
   if ([...name].length > 80) throw new Error('Keep the job name to 80 characters or fewer.');
   if ([...description].length > 1000) throw new Error('Keep the job description to 1000 characters or fewer.');
-  if (draft.kind === 'project-health' && !projectName) throw new Error('A project name is required for a health check job.');
-  if ([...projectName].length > 120) throw new Error('Keep the project name to 120 characters or fewer.');
+  if (!script.trim()) throw new Error('A Bash script is required.');
   if (!Number.isInteger(intervalMinutes) || intervalMinutes < 1 || intervalMinutes > 1440) {
     throw new Error('Enter an interval from 1 to 1440 whole minutes.');
   }
@@ -96,15 +83,13 @@ function definitionFromDraft(draft: JobDraft): JobDefinitionInput {
   return {
     name,
     description,
-    kind: draft.kind,
-    projectName,
+    script,
     enabled: draft.enabled,
     schedule: { intervalMinutes, offsetMinutes },
   };
 }
 
 const supportedRunStatuses = new Set<string>(['running', 'healthy', 'unhealthy', 'failed']);
-const supportedJobKinds = new Set<string>(jobKindOptions.map((option) => option.value));
 
 function normalizeRun(run: JobRunBinding): JobRun {
   if (!supportedRunStatuses.has(run.status)) throw new Error(`Unsupported job run status: ${run.status}`);
@@ -112,8 +97,7 @@ function normalizeRun(run: JobRunBinding): JobRun {
 }
 
 function normalizeJob(job: JobBinding): Job {
-  if (!supportedJobKinds.has(job.kind)) throw new Error(`Unsupported job type: ${job.kind}`);
-  return { ...job, kind: job.kind as JobKind, lastRun: job.lastRun ? normalizeRun(job.lastRun) : undefined };
+  return { ...job, lastRun: job.lastRun ? normalizeRun(job.lastRun) : undefined };
 }
 
 const runStatusLabel: Record<JobRun['status'], string> = {
@@ -135,7 +119,8 @@ type JobEditorFormProps = {
 
 function JobEditorForm({ mode, draft, saving, error, onDraftChange, onSubmit, onCancel }: JobEditorFormProps) {
   const idPrefix = `job-${mode}-form`;
-  const kindHelpID = `${idPrefix}-kind-help`;
+  const scriptHelpID = `${idPrefix}-script-help`;
+  const scriptNoticeID = `${idPrefix}-script-notice`;
   const scheduleHintID = `${idPrefix}-schedule-hint`;
   const isCreate = mode === 'create';
 
@@ -174,47 +159,21 @@ function JobEditorForm({ mode, draft, saving, error, onDraftChange, onSubmit, on
         </label>
       </div>
 
-      {isCreate ? (
-        <label className="jobs-editor-field" htmlFor={`${idPrefix}-kind`}>
-          <span>Job type</span>
-          <select
-            id={`${idPrefix}-kind`}
-            value={draft.kind}
-            onChange={(event) => {
-              const kind = event.target.value as JobKind;
-              onDraftChange({ kind, projectName: kind === 'project-health' ? draft.projectName : '' });
-            }}
-            aria-describedby={kindHelpID}
-            disabled={saving}
-          >
-            {jobKindOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-          </select>
-          <small id={kindHelpID}>{jobKindOptions.find((option) => option.value === draft.kind)?.help}</small>
-        </label>
-      ) : (
-        <div className="jobs-editor-kind" aria-describedby={kindHelpID}>
-          <span>Job type</span>
-          <strong>{jobKindLabel(draft.kind)}</strong>
-          <small id={kindHelpID}>Job type stays fixed after creation.</small>
-        </div>
-      )}
-
-      {draft.kind === 'project-health' && (
-        <label className="jobs-editor-field" htmlFor={`${idPrefix}-project`}>
-          <span>Project name</span>
-          <input
-            id={`${idPrefix}-project`}
-            type="text"
-            maxLength={120}
-            required
-            value={draft.projectName}
-            onChange={(event) => onDraftChange({ projectName: event.target.value })}
-            aria-describedby={`${idPrefix}-project-help`}
-            disabled={saving}
-          />
-          <small id={`${idPrefix}-project-help`}>The check resolves a loaded project with this name when it runs.</small>
-        </label>
-      )}
+      <p id={scriptNoticeID} className="jobs-script-notice" role="note">Scripts run locally with the operating system permissions of the user running Nala Ctrl.</p>
+      <label className="jobs-editor-field jobs-script-field" htmlFor={`${idPrefix}-script`}>
+        <span>Bash script</span>
+        <textarea
+          id={`${idPrefix}-script`}
+          rows={10}
+          required
+          spellCheck={false}
+          value={draft.script}
+          onChange={(event) => onDraftChange({ script: event.target.value })}
+          aria-describedby={`${scriptHelpID} ${scriptNoticeID}`}
+          disabled={saving}
+        />
+        <small id={scriptHelpID}>Saved script source. Keep setup, commands, and error handling in the script you want scheduled.</small>
+      </label>
 
       <div className="jobs-schedule-fields">
         <label htmlFor={`${idPrefix}-interval`}>
@@ -565,8 +524,7 @@ export function JobsView() {
       const updated = normalizeJob(await UpdateJob(job.id, new wailsMain.JobDefinitionInput({
         name: job.name,
         description: job.description,
-        kind: job.kind,
-        projectName: job.projectName ?? '',
+        script: job.script,
         enabled: !job.enabled,
         schedule: job.schedule,
       })));
@@ -711,7 +669,7 @@ export function JobsView() {
       ) : jobs.length === 0 ? (
         <div className="jobs-state jobs-state-empty">
           <h2>No scheduled jobs</h2>
-          <p>No jobs are registered yet. Use New job to add a supported check.</p>
+          <p>No jobs are registered yet. Use New job to add a local Bash script.</p>
         </div>
       ) : (
         <div className="jobs-layout">
@@ -754,7 +712,7 @@ export function JobsView() {
                   <div className="jobs-detail-title-copy">
                     <p className="eyebrow">JOB</p>
                     <h2 id="job-detail-title" title={selectedJob.name}>{selectedJob.name}</h2>
-                    <p className="jobs-kind-summary">{jobKindLabel(selectedJob.kind)} <span>{selectedJob.enabled ? 'Enabled' : 'Paused'}</span></p>
+                    <p className="jobs-enabled-summary">{selectedJob.enabled ? 'Enabled' : 'Paused'}</p>
                     {selectedJob.description && <p>{selectedJob.description}</p>}
                   </div>
                   <button
@@ -860,6 +818,7 @@ export function JobsView() {
                           <button type="button" className={`jobs-run-item${run.id === selectedRunId ? ' is-selected' : ''}`} onClick={() => selectRun(run.id)} aria-pressed={run.id === selectedRunId}>
                             <span className={`jobs-run-status status-${run.status}`}>{runStatusLabel[run.status]}</span>
                             <time dateTime={run.startedAt}>{formatDateTime(run.startedAt)}</time>
+                          {typeof run.exitCode === 'number' && <span className={`jobs-run-exit-result${run.exitCode === 0 ? ' is-success' : ' is-error'}`}>Exit code {run.exitCode}</span>}
                             <span className="jobs-run-summary">{run.summary}</span>
                           </button>
                         </li>
@@ -872,7 +831,7 @@ export function JobsView() {
                   <div className="jobs-section-heading">
                     <div>
                       <h3 id="job-output-title">Run output</h3>
-                      {selectedRun && <p>{runStatusLabel[selectedRun.status]} · started {formatDateTime(selectedRun.startedAt)}</p>}
+                      {selectedRun && <p>{runStatusLabel[selectedRun.status]} · started {formatDateTime(selectedRun.startedAt)}{typeof selectedRun.exitCode === 'number' ? ` · exit code ${selectedRun.exitCode}` : ''}</p>}
                     </div>
                     {selectedRun && <button type="button" className="jobs-edit-button" onClick={() => setLogRetryRevision((revision) => revision + 1)} disabled={logLoading}>Refresh output</button>}
                   </div>

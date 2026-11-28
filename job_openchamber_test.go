@@ -1,45 +1,55 @@
 package main
 
 import (
-	"errors"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"os/exec"
 	"strings"
 	"testing"
 )
 
-func TestSetOpenChamberDirectoryHeaderUsesEncodedPath(t *testing.T) {
-	request := httptest.NewRequest("GET", "http://127.0.0.1/api/session/test", nil)
-	setOpenChamberDirectoryHeader(request, `C:\Users\Example User\Documents\Projects\Nala Ctrl Usage Monitor`)
-
-	const want = `C%3A%5CUsers%5CExample%20User%5CDocuments%5CProjects%5CNala%20Ctrl%20Usage%20Monitor`
-	if got := request.Header.Get(openChamberDirectoryHeader); got != want {
-		t.Fatalf("directory header = %q, want %q", got, want)
+func TestOpenChamberExecutableNameIsExact(t *testing.T) {
+	for _, name := range []string{"OpenChamber", "OpenChamber.exe", `/opt/OpenChamber`, `C:\\Program Files\\OpenChamber.exe`} {
+		if !isOpenChamberExecutable(name) {
+			t.Errorf("%q was not recognized as OpenChamber", name)
+		}
+	}
+	for _, name := range []string{"openchamber-helper", "OpenChamber Beta.exe", "other.exe"} {
+		if isOpenChamberExecutable(name) {
+			t.Errorf("%q was incorrectly recognized as OpenChamber", name)
+		}
 	}
 }
 
-func TestOpenChamberUsageProbePermissionsKeepReadToolWithoutProjectAccess(t *testing.T) {
-	permissions, readResource, err := openChamberUsageProbePermissions()
-	if err != nil {
-		t.Fatalf("create probe permissions: %v", err)
+func TestStarterJobScriptsAreEmbeddedBashSource(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("Bash is unavailable on PATH")
 	}
-	if len(permissions) != 2 {
-		t.Fatalf("permission count = %d, want 2", len(permissions))
+	for _, definition := range starterJobDefinitions {
+		t.Run(definition.id, func(t *testing.T) {
+			source := embeddedStarterJobScript(definition.scriptName)
+			if !strings.HasPrefix(source, "#!/usr/bin/env bash\n") {
+				t.Fatal("starter job source is not a Bash script")
+			}
+			command := exec.Command("bash", "-n")
+			command.Stdin = strings.NewReader(source)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("bash -n failed: %v: %s", err, output)
+			}
+		})
 	}
-	if !hasOpenChamberUsageProbePermissions(permissions, readResource) {
-		t.Fatal("probe permissions do not keep read advertised while denying other paths")
-	}
-	if permissions[0] != (openChamberPermissionRule{Action: "*", Resource: "*", Effect: "deny"}) {
-		t.Fatalf("blanket permission = %#v, want deny all", permissions[0])
-	}
-	if permissions[1] != (openChamberPermissionRule{Action: "read", Resource: readResource, Effect: "allow"}) {
-		t.Fatalf("read permission = %#v, want the isolated allow path", permissions[1])
-	}
-	if !strings.HasPrefix(readResource, filepath.Join(os.TempDir(), "nala-ctrl-openchamber-no-read-")) {
-		t.Fatalf("read resource = %q, want a unique temp path", readResource)
-	}
-	if _, err := os.Lstat(filepath.Dir(readResource)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("read allow directory exists or cannot be checked: %v", err)
+}
+
+func TestOpenChamberScriptKeepsTheProbeLoopbackAndRestricted(t *testing.T) {
+	source := embeddedStarterJobScript("openchamber-free-usage.sh")
+	for _, required := range []string{
+		"--noproxy '*'",
+		"openchamber-guard",
+		"/api/openchamber/directory",
+		"/api/experimental/session/",
+		"deepseek-v4.1-flash-free",
+		"effect:\"deny\"",
+	} {
+		if !strings.Contains(source, required) {
+			t.Errorf("OpenChamber Bash source is missing %q", required)
+		}
 	}
 }

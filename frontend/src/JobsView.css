@@ -18,14 +18,12 @@
 .jobs-editor-field { display:flex; min-width:0; flex-direction:column; gap:5px; color:#526157; font-size:10px; font-weight:620; }
 .jobs-editor-field>span { color:#526157; }
 .jobs-editor-field small { color:var(--ink-muted); font-size:9px; font-weight:450; line-height:1.4; }
-.jobs-editor-field input,.jobs-editor-field select,.jobs-editor-field textarea { width:100%; min-width:0; min-height:40px; padding:8px 9px; color:#3b4b40; border:1px solid #d8e1d8; border-radius:5px; background:#fff; font-family:var(--sans); font-size:11px; font-weight:450; }
+.jobs-editor-field input,.jobs-editor-field textarea { width:100%; min-width:0; min-height:40px; padding:8px 9px; color:#3b4b40; border:1px solid #d8e1d8; border-radius:5px; background:#fff; font-family:var(--sans); font-size:11px; font-weight:450; }
 .jobs-editor-field textarea { min-height:58px; resize:vertical; line-height:1.45; }
-.jobs-editor-field select { cursor:pointer; }
-.jobs-editor-field input:focus-visible,.jobs-editor-field select:focus-visible,.jobs-editor-field textarea:focus-visible { outline:2px solid #829e86; outline-offset:2px; }
-.jobs-editor-field input:disabled,.jobs-editor-field select:disabled,.jobs-editor-field textarea:disabled { color:#718176; background:#f1f4f0; cursor:progress; }
-.jobs-editor-kind { display:flex; min-width:0; flex-direction:column; gap:4px; color:#526157; font-size:10px; }
-.jobs-editor-kind strong { color:#35453a; font-size:11px; font-weight:650; }
-.jobs-editor-kind small { color:var(--ink-muted); font-size:9px; line-height:1.4; }
+.jobs-editor-field input:focus-visible,.jobs-editor-field textarea:focus-visible { outline:2px solid #829e86; outline-offset:2px; }
+.jobs-editor-field input:disabled,.jobs-editor-field textarea:disabled { color:#718176; background:#f1f4f0; cursor:progress; }
+.jobs-script-field textarea { min-height:240px; font-family:var(--mono); font-size:10px; line-height:1.55; tab-size:2; white-space:pre; overflow:auto; }
+.jobs-script-notice { margin:-2px 0 0; padding:9px 10px; color:#526157; border:1px solid #dce4dc; border-radius:5px; background:#f7f9f5; font-size:10px; line-height:1.45; }
 .jobs-enabled-toggle { display:flex; min-width:0; align-items:flex-start; gap:9px; color:#405146; cursor:pointer; }
 .jobs-enabled-toggle input { width:16px; height:16px; flex:0 0 16px; margin:1px 0 0; accent-color:#35523e; cursor:pointer; }
 .jobs-enabled-toggle input:focus-visible { outline:2px solid #829e86; outline-offset:2px; }
@@ -71,8 +69,7 @@
 .jobs-manual-run-feedback { margin:9px 0 0; }
 .jobs-detail-title-copy .eyebrow { margin:0 0 5px; font-size:8px; }
 .jobs-detail-title-copy h2 { overflow:hidden; margin:0; color:#26342c; font-family:var(--display); font-size:25px; font-weight:500; letter-spacing:-.6px; line-height:1.1; text-overflow:ellipsis; white-space:nowrap; }
-.jobs-kind-summary { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin:5px 0 0; color:var(--ink-muted); font-size:9px; line-height:1.4; }
-.jobs-kind-summary span { color:#4d7354; font-weight:650; }
+.jobs-enabled-summary { margin:5px 0 0; color:#4d7354; font-size:9px; font-weight:650; line-height:1.4; }
 .jobs-detail-title-copy>p:not(.eyebrow) { margin:6px 0 0; color:var(--ink-muted); font-size:10px; line-height:1.5; }
 .jobs-schedule-section { padding:13px 0 14px; border-bottom:1px solid #dce4dc; }
 .jobs-schedule-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
@@ -123,6 +120,9 @@
 .jobs-run-status.status-running { color:#5a765f; }
 .jobs-run-status.status-healthy { color:#4d7354; }
 .jobs-run-status.status-unhealthy,.jobs-run-status.status-failed { color:#8b4f3e; }
+.jobs-run-exit-result { grid-column:1 / -1; color:#52665a; font-family:var(--mono); font-size:8px; font-weight:600; }
+.jobs-run-exit-result.is-success { color:#4d7354; }
+.jobs-run-exit-result.is-error { color:#8b4f3e; }
 .jobs-run-item time { overflow:hidden; color:var(--ink-muted); font-family:var(--mono); font-size:8px; text-align:right; text-overflow:ellipsis; white-space:nowrap; }
 .jobs-run-summary { grid-column:1 / -1; overflow:hidden; color:#617066; font-size:9px; line-height:1.4; text-overflow:ellipsis; white-space:nowrap; }
 .jobs-no-runs { margin:0; padding:9px 1px 3px; color:var(--ink-muted); font-size:10px; line-height:1.5; }

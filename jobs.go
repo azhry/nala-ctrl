@@ -6,9 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,20 +13,19 @@ import (
 )
 
 const (
-	jobStatusHealthy           = "healthy"
-	jobStatusUnhealthy         = "unhealthy"
-	jobStatusFailed            = "failed"
-	jobStatusRunning           = "running"
-	jobHistoryLimit            = 50
-	jobRecentRunsLimit         = 15
-	jobOutputLineLimit         = 200
-	jobOutputByteLimit         = 24 * 1024
-	jobKindMinikubePortForward = "minikube-port-forwards"
-	jobKindProjectHealth       = "project-health"
-	jobKindOpenChamberUsage    = "openchamber-free-usage"
-	jobNameLimit               = 80
-	jobDescriptionLimit        = 1000
-	jobProjectNameLimit        = 120
+	jobStatusHealthy    = "healthy"
+	jobStatusUnhealthy  = "unhealthy"
+	jobStatusFailed     = "failed"
+	jobStatusRunning    = "running"
+	jobHistoryLimit     = 50
+	jobRecentRunsLimit  = 15
+	jobOutputLineLimit  = 200
+	jobOutputByteLimit  = 24 * 1024
+	jobNameLimit        = 80
+	jobDescriptionLimit = 1000
+	jobProjectNameLimit = 120
+	jobScriptByteLimit  = 64 * 1024
+	jobRunTimeout       = 10 * time.Minute
 )
 
 type JobSchedule struct {
@@ -41,8 +37,7 @@ type Job struct {
 	ID          string      `json:"id"`
 	Name        string      `json:"name"`
 	Description string      `json:"description"`
-	Kind        string      `json:"kind"`
-	ProjectName string      `json:"projectName,omitempty"`
+	Script      string      `json:"script"`
 	Enabled     bool        `json:"enabled"`
 	Schedule    JobSchedule `json:"schedule"`
 	NextRunAt   time.Time   `json:"nextRunAt"`
@@ -52,8 +47,7 @@ type Job struct {
 type JobDefinitionInput struct {
 	Name        string      `json:"name"`
 	Description string      `json:"description"`
-	Kind        string      `json:"kind"`
-	ProjectName string      `json:"projectName"`
+	Script      string      `json:"script"`
 	Enabled     bool        `json:"enabled"`
 	Schedule    JobSchedule `json:"schedule"`
 }
@@ -65,14 +59,14 @@ type JobRun struct {
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 	Status     string     `json:"status"`
 	Summary    string     `json:"summary"`
+	ExitCode   *int       `json:"exitCode,omitempty"`
 }
 
 type starterJobDefinition struct {
 	id          string
 	name        string
 	description string
-	kind        string
-	projectName string
+	scriptName  string
 	schedule    JobSchedule
 }
 
@@ -87,12 +81,12 @@ type manualJobResult struct {
 }
 
 var starterJobDefinitions = []starterJobDefinition{
-	{id: "minikube-port-forwards", name: "Minikube port forwards", description: "Check and safely recover discovered kubectl port-forwards.", kind: jobKindMinikubePortForward, schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 0}},
-	{id: "health-nala-labs", name: "Nala Labs health", description: "Check the loaded backend service at /healthz.", kind: jobKindProjectHealth, projectName: "nala-labs", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 10}},
-	{id: "health-nala-svc", name: "Nala SVC health", description: "Check the loaded backend service at /healthz.", kind: jobKindProjectHealth, projectName: "nala-svc", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 20}},
-	{id: "health-nala-trace", name: "Nala Trace health", description: "Check the loaded backend service at /healthz.", kind: jobKindProjectHealth, projectName: "nala-trace", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 30}},
-	{id: "health-nala-grow", name: "Nala Grow health", description: "Check the loaded backend service at /healthz.", kind: jobKindProjectHealth, projectName: "nala-grow", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 40}},
-	{id: "openchamber-free-usage", name: "OpenChamber free usage reset", description: "Create a scheduled session in the dedicated Nala Ctrl Usage Monitor project using the project-scoped build agent and the default variant of OpenCode Zen's DeepSeek V4.1 Flash Free model. After an explicit free-limit response, watch active sessions using the same model while waiting 30 seconds before retrying, then allow up to three minutes for them to finish. A completed response in another session confirms availability; a successful probe can consume one free request.", kind: jobKindOpenChamberUsage, schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 50}},
+	{id: "minikube-port-forwards", name: "Minikube port forwards", description: "Check and safely recover discovered kubectl port-forwards.", scriptName: "minikube-port-forwards.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 0}},
+	{id: "health-nala-labs", name: "Nala Labs health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-labs.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 10}},
+	{id: "health-nala-svc", name: "Nala SVC health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-svc.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 20}},
+	{id: "health-nala-trace", name: "Nala Trace health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-trace.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 30}},
+	{id: "health-nala-grow", name: "Nala Grow health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-grow.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 40}},
+	{id: "openchamber-free-usage", name: "OpenChamber free usage reset", description: "Create a scheduled session in the dedicated Nala Ctrl Usage Monitor project using the project-scoped build agent and the default variant of OpenCode Zen's DeepSeek V4.1 Flash Free model. After an explicit free-limit response, watch active sessions using the same model while waiting 30 seconds before retrying, then allow up to three minutes for them to finish. A completed response in another session confirms availability; a successful probe can consume one free request.", scriptName: "openchamber-free-usage.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 50}},
 }
 
 type JobScheduler struct {
@@ -190,7 +184,7 @@ func (s *JobScheduler) GetJobs() ([]Job, error) {
 func jobFromStored(saved storedJob) Job {
 	job := Job{
 		ID: saved.ID, Name: saved.Name, Description: saved.Description,
-		Kind: saved.Kind, ProjectName: saved.ProjectName, Enabled: saved.Enabled,
+		Script: saved.Script, Enabled: saved.Enabled,
 		Schedule: saved.Schedule, NextRunAt: saved.NextRunAt,
 	}
 	if len(saved.Runs) > 0 {
@@ -289,7 +283,7 @@ func (s *JobScheduler) CreateJob(input JobDefinitionInput) (Job, error) {
 	if s.loadErr != nil {
 		return Job{}, errors.New("saved jobs could not be updated")
 	}
-	if err := jobDefinitionConflict(s.state.Jobs, normalized.Name, normalized.Kind, normalized.ProjectName, ""); err != nil {
+	if err := jobDefinitionConflict(s.state.Jobs, normalized.Name, ""); err != nil {
 		return Job{}, err
 	}
 	jobID := newJobID()
@@ -297,8 +291,8 @@ func (s *JobScheduler) CreateJob(input JobDefinitionInput) (Job, error) {
 		jobID = newJobID()
 	}
 	saved := storedJob{
-		ID: jobID, Kind: normalized.Kind, Name: normalized.Name, Description: normalized.Description,
-		ProjectName: normalized.ProjectName, Enabled: normalized.Enabled, Schedule: normalized.Schedule,
+		ID: jobID, Name: normalized.Name, Description: normalized.Description, Script: normalized.Script,
+		Enabled: normalized.Enabled, Schedule: normalized.Schedule,
 		NextRunAt: nextJobRunAt(normalized.Schedule, time.Now()), Runs: []storedJobRun{},
 	}
 	previous := s.state.Jobs
@@ -324,16 +318,15 @@ func (s *JobScheduler) UpdateJob(jobID string, input JobDefinitionInput) (Job, e
 	if saved == nil {
 		return Job{}, errors.New("job was not found")
 	}
-	if saved.Kind != normalized.Kind {
-		return Job{}, errors.New("a job's type cannot be changed; delete it and create a new job instead")
-	}
-	if err := jobDefinitionConflict(s.state.Jobs, normalized.Name, normalized.Kind, normalized.ProjectName, jobID); err != nil {
+	if err := jobDefinitionConflict(s.state.Jobs, normalized.Name, jobID); err != nil {
 		return Job{}, err
 	}
 	previous := *saved
 	saved.Name = normalized.Name
 	saved.Description = normalized.Description
-	saved.ProjectName = normalized.ProjectName
+	saved.Script = normalized.Script
+	saved.Kind = ""
+	saved.ProjectName = ""
 	saved.Enabled = normalized.Enabled
 	if previous.Schedule != normalized.Schedule || (!previous.Enabled && normalized.Enabled) || saved.NextRunAt.IsZero() {
 		saved.NextRunAt = nextJobRunAt(normalized.Schedule, time.Now())
@@ -385,7 +378,7 @@ func (s *JobScheduler) DeleteJob(jobID string) error {
 }
 
 func normalizeJobDefinition(input JobDefinitionInput) (JobDefinitionInput, error) {
-	normalized := JobDefinitionInput{Enabled: input.Enabled, Schedule: input.Schedule}
+	normalized := JobDefinitionInput{Enabled: input.Enabled, Schedule: input.Schedule, Script: input.Script}
 	normalized.Name = strings.TrimSpace(input.Name)
 	if normalized.Name == "" {
 		return JobDefinitionInput{}, errors.New("a job name is required")
@@ -397,19 +390,14 @@ func normalizeJobDefinition(input JobDefinitionInput) (JobDefinitionInput, error
 	if utf8.RuneCountInString(normalized.Description) > jobDescriptionLimit {
 		return JobDefinitionInput{}, fmt.Errorf("keep the job description to %d characters or fewer", jobDescriptionLimit)
 	}
-	normalized.Kind = strings.TrimSpace(input.Kind)
-	switch normalized.Kind {
-	case jobKindMinikubePortForward, jobKindOpenChamberUsage:
-	case jobKindProjectHealth:
-		normalized.ProjectName = strings.TrimSpace(input.ProjectName)
-		if normalized.ProjectName == "" {
-			return JobDefinitionInput{}, errors.New("a project name is required for a health check job")
-		}
-		if utf8.RuneCountInString(normalized.ProjectName) > jobProjectNameLimit {
-			return JobDefinitionInput{}, fmt.Errorf("keep the project name to %d characters or fewer", jobProjectNameLimit)
-		}
-	default:
-		return JobDefinitionInput{}, errors.New("the job type is not supported")
+	if strings.TrimSpace(normalized.Script) == "" {
+		return JobDefinitionInput{}, errors.New("a Bash script is required")
+	}
+	if len(normalized.Script) > jobScriptByteLimit {
+		return JobDefinitionInput{}, fmt.Errorf("keep the Bash script to %d bytes or fewer", jobScriptByteLimit)
+	}
+	if strings.IndexByte(normalized.Script, 0) >= 0 {
+		return JobDefinitionInput{}, errors.New("the Bash script contains a null byte")
 	}
 	if err := validateJobSchedule(normalized.Schedule); err != nil {
 		return JobDefinitionInput{}, err
@@ -417,23 +405,13 @@ func normalizeJobDefinition(input JobDefinitionInput) (JobDefinitionInput, error
 	return normalized, nil
 }
 
-func jobDefinitionConflict(jobs []storedJob, name, kind, projectName, excludeID string) error {
+func jobDefinitionConflict(jobs []storedJob, name, excludeID string) error {
 	for _, job := range jobs {
-		if job.ID == excludeID || job.Kind != kind {
+		if job.ID == excludeID {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(job.Name), strings.TrimSpace(name)) {
-			return fmt.Errorf("a job named %q already exists for this type", name)
-		}
-		switch kind {
-		case jobKindMinikubePortForward:
-			return errors.New("a Minikube port forwards job already exists")
-		case jobKindOpenChamberUsage:
-			return errors.New("an OpenChamber free usage job already exists")
-		case jobKindProjectHealth:
-			if strings.EqualFold(job.ProjectName, projectName) {
-				return fmt.Errorf("a health check job for %q already exists", projectName)
-			}
+			return fmt.Errorf("a job named %q already exists", name)
 		}
 	}
 	return nil
@@ -561,8 +539,8 @@ func (s *JobScheduler) executeJob(ctx context.Context, jobID string) (JobRun, er
 		s.mu.Unlock()
 		return JobRun{}, errors.New("job was not found")
 	}
-	kind := saved.Kind
-	projectName := saved.ProjectName
+	script := saved.Script
+	jobName := saved.Name
 	previousRuns := saved.Runs
 	saved.Runs = append(saved.Runs, run)
 	if len(saved.Runs) > jobHistoryLimit {
@@ -575,22 +553,24 @@ func (s *JobScheduler) executeJob(ctx context.Context, jobID string) (JobRun, er
 		return JobRun{}, errors.New("the manual job run could not be saved")
 	}
 	s.mu.Unlock()
-	var output []string
-	switch kind {
-	case jobKindOpenChamberUsage:
-		run.Status, run.Summary, output = runOpenChamberFreeUsageCheck(ctx)
-	case jobKindProjectHealth:
-		run.Status, run.Summary, output = s.runProjectHealthCheck(ctx, projectName)
-	case jobKindMinikubePortForward:
-		run.Status, run.Summary, output = s.runMinikubePortForwardCheck(ctx)
-	default:
-		run.Status = jobStatusFailed
-		run.Summary = "The job type is not supported."
-		output = []string{"The saved job type is not supported by this version of Nala Ctrl."}
+	scriptResult := runJobScript(ctx, script, s.jobScriptEnvironment(jobID, jobName))
+	if output, markerErr := s.absorbJobScriptMarkers(jobID, scriptResult.output); markerErr != nil {
+		scriptResult.status = jobStatusFailed
+		exitCode := 2
+		scriptResult.exitCode = &exitCode
+		scriptResult.output = append(output, markerErr.Error())
+		scriptResult.summary = markerErr.Error()
+	} else {
+		scriptResult.output = output
+		scriptResult.summary = firstJobSummary(output, valueOrZero(scriptResult.exitCode))
 	}
+	run.Status = scriptResult.status
+	run.Summary = scriptResult.summary
+	run.ExitCode = scriptResult.exitCode
+	run.Output = scriptResult.output
 	finished := time.Now()
 	run.FinishedAt = &finished
-	run.Output = boundJobOutput(output)
+	run.Output = boundJobOutput(run.Output)
 	s.mu.Lock()
 	var saveErr error
 	if saved := s.findJobLocked(jobID); saved != nil {
@@ -610,57 +590,11 @@ func (s *JobScheduler) executeJob(ctx context.Context, jobID string) (JobRun, er
 	return run.JobRun, nil
 }
 
-func (s *JobScheduler) runProjectHealthCheck(ctx context.Context, projectName string) (string, string, []string) {
-	spec, err := s.manager.loadedBackendService(projectName)
-	if err != nil || spec.Port == nil || *spec.Port < 1 || *spec.Port > 65535 {
-		return jobStatusFailed, "The loaded backend service or its configured port could not be resolved.", []string{"Backend service unavailable or missing a valid configured port."}
+func valueOrZero(value *int) int {
+	if value == nil {
+		return 0
 	}
-	address := "http://127.0.0.1:" + strconv.Itoa(*spec.Port) + "/healthz"
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return jobStatusFailed, "The local health check could not be created.", []string{"Could not create the local health check request."}
-	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	response, err := client.Do(request)
-	if err != nil {
-		return jobStatusUnhealthy, "The backend health endpoint did not respond.", []string{"GET /healthz could not connect or timed out."}
-	}
-	defer response.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return jobStatusUnhealthy, fmt.Sprintf("The backend health endpoint returned HTTP %d.", response.StatusCode), []string{fmt.Sprintf("GET /healthz returned HTTP %d.", response.StatusCode)}
-	}
-	return jobStatusHealthy, fmt.Sprintf("The backend health endpoint returned HTTP %d.", response.StatusCode), []string{fmt.Sprintf("GET /healthz returned HTTP %d.", response.StatusCode)}
-}
-
-func (m *Manager) loadedBackendService(projectName string) (projectSpec, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	var projectID string
-	for id, project := range m.projects {
-		if strings.EqualFold(project.Name, projectName) {
-			if projectID != "" {
-				return projectSpec{}, errors.New("project name is ambiguous")
-			}
-			projectID = id
-		}
-	}
-	if projectID == "" {
-		return projectSpec{}, errors.New("project is not loaded")
-	}
-	var backend projectSpec
-	for _, spec := range m.services {
-		if spec.ProjectID == projectID && strings.EqualFold(spec.Name, "backend") {
-			if backend.ID != "" {
-				return projectSpec{}, errors.New("backend service is ambiguous")
-			}
-			backend = spec
-		}
-	}
-	if backend.ID == "" {
-		return projectSpec{}, errors.New("backend service is not configured")
-	}
-	return backend, nil
+	return *value
 }
 
 func (s *JobScheduler) findJobLocked(id string) *storedJob {

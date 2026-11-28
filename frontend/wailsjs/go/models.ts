@@ -59,6 +59,7 @@ export namespace main {
 	    finishedAt?: any;
 	    status: string;
 	    summary: string;
+	    exitCode?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new JobRun(source);
@@ -72,6 +73,7 @@ export namespace main {
 	        this.finishedAt = this.convertValues(source["finishedAt"], null);
 	        this.status = source["status"];
 	        this.summary = source["summary"];
+	        this.exitCode = source["exitCode"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -110,8 +112,7 @@ export namespace main {
 	    id: string;
 	    name: string;
 	    description: string;
-	    kind: string;
-	    projectName?: string;
+	    script: string;
 	    enabled: boolean;
 	    schedule: JobSchedule;
 	    // Go type: time
@@ -127,8 +128,7 @@ export namespace main {
 	        this.id = source["id"];
 	        this.name = source["name"];
 	        this.description = source["description"];
-	        this.kind = source["kind"];
-	        this.projectName = source["projectName"];
+	        this.script = source["script"];
 	        this.enabled = source["enabled"];
 	        this.schedule = this.convertValues(source["schedule"], JobSchedule);
 	        this.nextRunAt = this.convertValues(source["nextRunAt"], null);
@@ -156,8 +156,7 @@ export namespace main {
 	export class JobDefinitionInput {
 	    name: string;
 	    description: string;
-	    kind: string;
-	    projectName: string;
+	    script: string;
 	    enabled: boolean;
 	    schedule: JobSchedule;
 	
@@ -169,8 +168,7 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.name = source["name"];
 	        this.description = source["description"];
-	        this.kind = source["kind"];
-	        this.projectName = source["projectName"];
+	        this.script = source["script"];
 	        this.enabled = source["enabled"];
 	        this.schedule = this.convertValues(source["schedule"], JobSchedule);
 	    }

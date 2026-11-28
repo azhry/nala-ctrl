@@ -79,8 +79,8 @@ func TestJobsFileMigratesLegacyDefinitionsAndKeepsDeletions(t *testing.T) {
 		t.Fatalf("migrated %d jobs, want 1", len(jobs))
 	}
 	migrated := jobs[0]
-	if migrated.Kind != jobKindMinikubePortForward || !migrated.Enabled {
-		t.Fatalf("migrated definition = %#v, want an enabled Minikube job", migrated)
+	if !migrated.Enabled || !strings.Contains(migrated.Script, "kubectl-forward-ready") {
+		t.Fatalf("migrated definition = %#v, want an enabled editable Minikube script", migrated)
 	}
 	if migrated.Name != "Minikube port forwards" || migrated.Description == "Old description" {
 		t.Fatalf("migrated name/description = %q/%q, want the starter copy", migrated.Name, migrated.Description)
@@ -105,46 +105,105 @@ func TestJobsFileMigratesLegacyDefinitionsAndKeepsDeletions(t *testing.T) {
 	}
 }
 
-func TestJobDefinitionsAreManagedByKind(t *testing.T) {
+func TestParameterizedJobsMigrateToScriptsAndKeepMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	versionTwo := `{
+  "version": 2,
+  "jobs": [
+    {
+      "id": "custom-health",
+      "kind": "project-health",
+      "name": "Custom health label",
+      "description": "Keep this description.",
+      "projectName": "Nala Labs QA",
+      "enabled": false,
+      "schedule": {"intervalMinutes": 45, "offsetMinutes": 15},
+      "nextRunAt": "2026-11-15T11:00:00Z",
+      "runs": [{
+        "id": "job-run-v2",
+        "jobId": "custom-health",
+        "startedAt": "2026-11-15T10:00:00Z",
+        "finishedAt": "2026-11-15T10:00:01Z",
+        "status": "healthy",
+        "summary": "Legacy result",
+        "output": ["Legacy output"]
+      }]
+    },
+    {
+      "id": "minikube-port-forwards",
+      "kind": "minikube-port-forwards",
+      "name": "Saved Minikube label",
+      "description": "Saved Minikube description.",
+      "enabled": true,
+      "schedule": {"intervalMinutes": 60, "offsetMinutes": 0},
+      "nextRunAt": "2026-11-15T11:00:00Z",
+      "runs": []
+    },
+    {
+      "id": "openchamber-free-usage",
+      "kind": "openchamber-free-usage",
+      "name": "Saved OpenChamber label",
+      "description": "Saved OpenChamber description.",
+      "enabled": true,
+      "schedule": {"intervalMinutes": 60, "offsetMinutes": 50},
+      "nextRunAt": "2026-11-15T11:00:00Z",
+      "runs": []
+    }
+  ]
+}`
+	if err := os.WriteFile(path, []byte(versionTwo), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.November, 15, 10, 5, 0, 0, time.UTC)
+	scheduler := seedTestScheduler(t, path, now)
+	jobs, err := scheduler.GetJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 3 {
+		t.Fatalf("migrated %d jobs, want 3", len(jobs))
+	}
+	byID := make(map[string]Job, len(jobs))
+	for _, job := range jobs {
+		byID[job.ID] = job
+	}
+	health := byID["custom-health"]
+	if health.Name != "Custom health label" || health.Description != "Keep this description." || health.Enabled || health.Schedule != (JobSchedule{IntervalMinutes: 45, OffsetMinutes: 15}) {
+		t.Fatalf("migrated health metadata = %#v", health)
+	}
+	if !strings.Contains(health.Script, "project_name='Nala Labs QA'") || health.LastRun == nil || health.LastRun.ID != "job-run-v2" {
+		t.Fatalf("migrated health source/history = %#v", health)
+	}
+	if !strings.Contains(byID["minikube-port-forwards"].Script, "kubectl-forward-ready") {
+		t.Fatal("Minikube definition did not migrate to Bash source")
+	}
+	if !strings.Contains(byID["openchamber-free-usage"].Script, "openchamber-guard") {
+		t.Fatal("OpenChamber definition did not migrate to Bash source")
+	}
+	if saved := readTestJobsFile(t, path); saved.Version != jobsFileVersion {
+		t.Fatalf("saved version = %d, want %d", saved.Version, jobsFileVersion)
+	}
+}
+
+func TestJobDefinitionsPersistEditableBashSource(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "jobs.json")
 	now := time.Date(2026, time.November, 15, 10, 5, 0, 0, time.UTC)
 	scheduler := seedTestScheduler(t, path, now)
 	schedule := JobSchedule{IntervalMinutes: 30, OffsetMinutes: 5}
 
 	if _, err := scheduler.CreateJob(JobDefinitionInput{
-		Name: "Duplicate health", Kind: jobKindProjectHealth, ProjectName: "NALA-LABS", Enabled: true, Schedule: schedule,
+		Name: "Nala Labs health", Script: "printf 'duplicate name\\n'", Enabled: true, Schedule: schedule,
 	}); err == nil {
-		t.Fatal("duplicate health job for one project was accepted")
-	}
-	if _, err := scheduler.CreateJob(JobDefinitionInput{
-		Name: "Duplicate Minikube", Kind: jobKindMinikubePortForward, Enabled: true, Schedule: schedule,
-	}); err == nil {
-		t.Fatal("duplicate Minikube job was accepted")
-	}
-	if _, err := scheduler.CreateJob(JobDefinitionInput{
-		Name: "Own health", Kind: jobKindProjectHealth, ProjectName: "nala-own", Enabled: true, Schedule: schedule,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := scheduler.CreateJob(JobDefinitionInput{
-		Name: "Own health", Kind: jobKindProjectHealth, ProjectName: "nala-other", Enabled: true, Schedule: schedule,
-	}); err == nil {
-		t.Fatal("duplicate health job name was accepted for a different project")
-	}
-	if _, err := scheduler.CreateJob(JobDefinitionInput{
-		Name: "Second own health", Kind: jobKindProjectHealth, ProjectName: "nala-own", Enabled: true, Schedule: schedule,
-	}); err == nil {
-		t.Fatal("second health job for one project was accepted")
+		t.Fatal("duplicate job name was accepted")
 	}
 
 	created, err := scheduler.CreateJob(JobDefinitionInput{
-		Name: "Nala Fresh health", Description: "Check the fresh backend.", Kind: jobKindProjectHealth,
-		ProjectName: "nala-fresh", Enabled: true, Schedule: schedule,
+		Name: "Nala Fresh health", Description: "Check the fresh backend.", Script: "printf 'first source\\n'", Enabled: true, Schedule: schedule,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.ID == "" || created.Kind != jobKindProjectHealth || !created.Enabled {
+	if created.ID == "" || created.Script != "printf 'first source\\n'" || !created.Enabled {
 		t.Fatalf("created job = %#v", created)
 	}
 	if created.NextRunAt.IsZero() || !created.NextRunAt.After(now) {
@@ -152,22 +211,16 @@ func TestJobDefinitionsAreManagedByKind(t *testing.T) {
 	}
 
 	updated, err := scheduler.UpdateJob(created.ID, JobDefinitionInput{
-		Name: "Renamed health", Description: "Updated.", Kind: jobKindProjectHealth,
-		ProjectName: "nala-fresh", Enabled: false, Schedule: JobSchedule{IntervalMinutes: 45, OffsetMinutes: 15},
+		Name: "Renamed health", Description: "Updated.", Script: "printf 'edited source\\n'", Enabled: false, Schedule: JobSchedule{IntervalMinutes: 45, OffsetMinutes: 15},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.Name != "Renamed health" || updated.Enabled || updated.Schedule.IntervalMinutes != 45 {
+	if updated.Name != "Renamed health" || updated.Script != "printf 'edited source\\n'" || updated.Enabled || updated.Schedule.IntervalMinutes != 45 {
 		t.Fatalf("updated job = %#v", updated)
 	}
 	if _, err := scheduler.UpdateJob(created.ID, JobDefinitionInput{
-		Name: "Wrong kind", Kind: jobKindMinikubePortForward, Enabled: true, Schedule: schedule,
-	}); err == nil {
-		t.Fatal("changing a job type was accepted")
-	}
-	if _, err := scheduler.UpdateJob(created.ID, JobDefinitionInput{
-		Name: "Bad schedule", Kind: jobKindProjectHealth, ProjectName: "nala-fresh", Enabled: true,
+		Name: "Bad schedule", Script: "printf 'still source\\n'", Enabled: true,
 		Schedule: JobSchedule{IntervalMinutes: 0, OffsetMinutes: 0},
 	}); err == nil {
 		t.Fatal("invalid schedule was accepted")
@@ -184,7 +237,7 @@ func TestJobDefinitionsAreManagedByKind(t *testing.T) {
 			continue
 		}
 		persisted = true
-		if job.Name != "Renamed health" || job.Enabled || job.ProjectName != "nala-fresh" || job.Schedule.IntervalMinutes != 45 {
+		if job.Name != "Renamed health" || job.Script != "printf 'edited source\\n'" || job.Enabled || job.Schedule.IntervalMinutes != 45 {
 			t.Fatalf("reloaded job = %#v", job)
 		}
 	}
@@ -215,7 +268,7 @@ func TestSeededOpenChamberDefinitionCanBeEditedUnchanged(t *testing.T) {
 	}
 	var openChamberJob *Job
 	for i := range jobs {
-		if jobs[i].Kind == jobKindOpenChamberUsage {
+		if jobs[i].ID == "openchamber-free-usage" {
 			openChamberJob = &jobs[i]
 			break
 		}
@@ -225,7 +278,7 @@ func TestSeededOpenChamberDefinitionCanBeEditedUnchanged(t *testing.T) {
 	}
 	input := JobDefinitionInput{
 		Name: "OpenChamber free usage monitor", Description: openChamberJob.Description,
-		Kind: openChamberJob.Kind, ProjectName: openChamberJob.ProjectName,
+		Script:  openChamberJob.Script,
 		Enabled: openChamberJob.Enabled, Schedule: openChamberJob.Schedule,
 	}
 	updated, err := scheduler.UpdateJob(openChamberJob.ID, input)
@@ -288,7 +341,7 @@ func TestPausedJobsAreSkippedButKeepHistoryAndNextRun(t *testing.T) {
 		}
 		paused = true
 		if _, err := scheduler.UpdateJob(job.ID, JobDefinitionInput{
-			Name: job.Name, Description: job.Description, Kind: job.Kind, ProjectName: job.ProjectName,
+			Name: job.Name, Description: job.Description, Script: job.Script,
 			Enabled: false, Schedule: job.Schedule,
 		}); err != nil {
 			t.Fatal(err)
