@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,14 +125,97 @@ func (w *boundedScriptOutput) result() (string, bool) {
 
 const scriptChildMarkerPrefix = "NALA_SCRIPT_CHILD:"
 
+func jobBashExecutable() (string, error) {
+	if runtime.GOOS != "windows" {
+		return exec.LookPath("bash")
+	}
+
+	candidates := make([]string, 0, 8)
+	if path, err := exec.LookPath("bash"); err == nil {
+		candidates = append(candidates, path)
+	}
+	if gitPath, err := exec.LookPath("git"); err == nil {
+		gitDir := filepath.Dir(gitPath)
+		switch strings.ToLower(filepath.Base(gitDir)) {
+		case "cmd":
+			candidates = append(candidates, filepath.Join(filepath.Dir(gitDir), "bin", "bash.exe"))
+		case "bin":
+			candidates = append(candidates, filepath.Join(gitDir, "bash.exe"))
+		}
+	}
+	roots := []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)")}
+	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+		roots = append(roots, filepath.Join(localAppData, "Programs"))
+	}
+	for _, root := range roots {
+		if root != "" {
+			candidates = append(candidates, filepath.Join(root, "Git", "bin", "bash.exe"))
+		}
+	}
+
+	seen := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
+		candidate, err := filepath.Abs(candidate)
+		if err != nil {
+			continue
+		}
+		key := strings.ToLower(filepath.Clean(candidate))
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if isWindowsWSLBashLauncher(candidate) {
+			continue
+		}
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if isMSYSBash(candidate) {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("Git Bash for Windows could not be found")
+}
+
+func isWindowsWSLBashLauncher(candidate string) bool {
+	systemRoot := os.Getenv("SystemRoot")
+	if systemRoot == "" {
+		systemRoot = os.Getenv("WINDIR")
+	}
+	if systemRoot != "" && strings.EqualFold(filepath.Clean(candidate), filepath.Clean(filepath.Join(systemRoot, "System32", "bash.exe"))) {
+		return true
+	}
+	localAppData := os.Getenv("LOCALAPPDATA")
+	if localAppData != "" && strings.EqualFold(filepath.Clean(candidate), filepath.Clean(filepath.Join(localAppData, "Microsoft", "WindowsApps", "bash.exe"))) {
+		return true
+	}
+	return false
+}
+
+func isMSYSBash(candidate string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, candidate, "--noprofile", "--norc", "-c", `case "${OSTYPE:-}" in msys*|cygwin*) exit 0;; *) exit 1;; esac`)
+	prepareCommand(cmd)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Run() == nil
+}
+
 func runJobScript(parent context.Context, script string, environment []string, verifyChild func(int32, int32, int64) bool) jobScriptResult {
-	if _, err := exec.LookPath("bash"); err != nil {
-		return jobScriptResult{status: jobStatusFailed, summary: "Bash could not be found on PATH.", output: []string{"This job was not run because Bash could not be found on PATH."}}
+	bashExecutable, err := jobBashExecutable()
+	if err != nil {
+		summary := "Bash could not be found on PATH."
+		if runtime.GOOS == "windows" {
+			summary = "Git Bash for Windows could not be found. Install Git for Windows or add its Bash executable to the app PATH."
+		}
+		return jobScriptResult{status: jobStatusFailed, summary: summary, output: []string{"This job was not run because " + summary}}
 	}
 	ctx, cancel := context.WithTimeout(parent, jobRunTimeout)
 	defer cancel()
 
-	cmd := exec.Command("bash", "--noprofile", "--norc", "-s")
+	cmd := exec.Command(bashExecutable, "--noprofile", "--norc", "-s")
 	cmd.Stdin = strings.NewReader(script)
 	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 		cmd.Dir = home

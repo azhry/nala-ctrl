@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,6 +120,7 @@ func (s *JobScheduler) loadOrSeedLocked(now time.Time) error {
 			return err
 		}
 	}
+	refreshOutdatedStarterScripts(&saved)
 	jobsByID := make(map[string]storedJob, len(saved.Jobs))
 	loaded := make([]storedJob, 0, len(saved.Jobs))
 	for _, job := range saved.Jobs {
@@ -231,6 +233,30 @@ func migrateParameterizedJobs(saved *jobsFile) error {
 	}
 	saved.Version = jobsFileVersion
 	return nil
+}
+
+// refreshOutdatedStarterScripts updates only exact historical starter-source
+// copies that depended on removed Go helpers. User-edited scripts do not match
+// these fingerprints and remain untouched.
+func refreshOutdatedStarterScripts(saved *jobsFile) {
+	manifest := embeddedJobScriptManifest()
+	starters := make(map[string]starterJobDefinition, len(manifest.Starters))
+	for _, starter := range manifest.Starters {
+		starters[starter.ID] = starter
+	}
+	for i := range saved.Jobs {
+		starter, exists := starters[saved.Jobs[i].ID]
+		if !exists || len(starter.PreviousScriptSHA256) == 0 {
+			continue
+		}
+		scriptHash := fmt.Sprintf("%x", sha256.Sum256([]byte(saved.Jobs[i].Script)))
+		for _, previousHash := range starter.PreviousScriptSHA256 {
+			if scriptHash == previousHash {
+				saved.Jobs[i].Script = embeddedStarterJobScript(starter.ScriptName)
+				break
+			}
+		}
+	}
 }
 
 func storedJobStringMetadata(job *storedJob, field string) (string, bool) {

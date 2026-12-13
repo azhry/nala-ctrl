@@ -65,11 +65,12 @@ type JobRun struct {
 }
 
 type starterJobDefinition struct {
-	ID          string      `json:"id"`
-	Name        string      `json:"name"`
-	Description string      `json:"description"`
-	ScriptName  string      `json:"scriptName"`
-	Schedule    JobSchedule `json:"schedule"`
+	ID                   string      `json:"id"`
+	Name                 string      `json:"name"`
+	Description          string      `json:"description"`
+	ScriptName           string      `json:"scriptName"`
+	PreviousScriptSHA256 []string    `json:"previousScriptSHA256,omitempty"`
+	Schedule             JobSchedule `json:"schedule"`
 }
 
 type jobScriptReplacement struct {

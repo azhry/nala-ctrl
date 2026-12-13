@@ -5,6 +5,10 @@
       "name": "Minikube port forwards",
       "description": "Check and safely recover discovered kubectl port-forwards.",
       "scriptName": "minikube-port-forwards.sh",
+      "previousScriptSHA256": [
+        "30352f33c76d052096d8c1221071d88ea7d4c1b3ba26f0c2e259fa0ef1f4040f",
+        "78eae912051ef4991ff20612ed088a3074c455e8060e345f2a20db8f2015df16"
+      ],
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 0 }
     },
     {
@@ -40,6 +44,9 @@
       "name": "OpenChamber free usage reset",
       "description": "Create a scheduled session in the dedicated Nala Ctrl Usage Monitor project using the project-scoped build agent and the default variant of OpenCode Zen's DeepSeek V4.1 Flash Free model. After an explicit free-limit response, watch active sessions using the same model while waiting 30 seconds before retrying, then allow up to three minutes for them to finish. A completed response in another session confirms availability; a successful probe can consume one free request.",
       "scriptName": "openchamber-free-usage.sh",
+      "previousScriptSHA256": [
+        "0e1d1073fa90bba98b9fc378129024f78bd28b426ce1a2e38ad53e6d7f8f9188"
+      ],
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 50 }
     }
   ],
