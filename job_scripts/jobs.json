@@ -43,6 +43,7 @@
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 50 }
     }
   ],
+  "legacyKindField": "kind",
   "legacyKinds": {
     "minikube-port-forwards": {
       "scriptName": "minikube-port-forwards.sh"

@@ -85,8 +85,9 @@ type legacyJobScriptDefinition struct {
 }
 
 type jobScriptManifest struct {
-	Starters    []starterJobDefinition               `json:"starters"`
-	LegacyKinds map[string]legacyJobScriptDefinition `json:"legacyKinds"`
+	Starters        []starterJobDefinition               `json:"starters"`
+	LegacyKindField string                               `json:"legacyKindField"`
+	LegacyKinds     map[string]legacyJobScriptDefinition `json:"legacyKinds"`
 }
 
 type manualJobRequest struct {
@@ -335,8 +336,6 @@ func (s *JobScheduler) UpdateJob(jobID string, input JobDefinitionInput) (Job, e
 	saved.Name = normalized.Name
 	saved.Description = normalized.Description
 	saved.Script = normalized.Script
-	saved.Kind = ""
-	saved.ProjectName = ""
 	saved.Enabled = normalized.Enabled
 	if previous.Schedule != normalized.Schedule || (!previous.Enabled && normalized.Enabled) || saved.NextRunAt.IsZero() {
 		saved.NextRunAt = nextJobRunAt(normalized.Schedule, time.Now())

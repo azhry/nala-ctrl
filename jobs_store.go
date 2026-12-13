@@ -24,17 +24,58 @@ type jobsFile struct {
 }
 
 type storedJob struct {
-	ID                 string          `json:"id"`
-	Kind               string          `json:"kind,omitempty"`
-	Name               string          `json:"name"`
-	Description        string          `json:"description"`
-	ProjectName        string          `json:"projectName,omitempty"`
-	Script             string          `json:"script,omitempty"`
-	Enabled            bool            `json:"enabled"`
-	Schedule           JobSchedule     `json:"schedule"`
-	NextRunAt          time.Time       `json:"nextRunAt"`
-	Runs               []storedJobRun  `json:"runs"`
-	LegacyForwardSpecs json.RawMessage `json:"forwardSpecs,omitempty"`
+	ID          string                     `json:"id"`
+	Name        string                     `json:"name"`
+	Description string                     `json:"description"`
+	Script      string                     `json:"script,omitempty"`
+	Enabled     bool                       `json:"enabled"`
+	Schedule    JobSchedule                `json:"schedule"`
+	NextRunAt   time.Time                  `json:"nextRunAt"`
+	Runs        []storedJobRun             `json:"runs"`
+	Extra       map[string]json.RawMessage `json:"-"`
+}
+
+func (job *storedJob) UnmarshalJSON(data []byte) error {
+	type storedJobFields storedJob
+	var fields storedJobFields
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*job = storedJob(fields)
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	known := []string{"id", "name", "description", "script", "enabled", "schedule", "nextRunAt", "runs"}
+	for key := range extra {
+		for _, field := range known {
+			if strings.EqualFold(key, field) {
+				delete(extra, key)
+				break
+			}
+		}
+	}
+	job.Extra = extra
+	return nil
+}
+
+func (job storedJob) MarshalJSON() ([]byte, error) {
+	type storedJobFields storedJob
+	data, err := json.Marshal(storedJobFields(job))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range job.Extra {
+		if _, exists := fields[key]; exists {
+			continue
+		}
+		fields[key] = value
+	}
+	return json.Marshal(fields)
 }
 
 type storedJobRun struct {
@@ -98,8 +139,6 @@ func (s *JobScheduler) loadOrSeedLocked(now time.Time) error {
 		if strings.TrimSpace(job.Script) == "" || len(job.Script) > jobScriptByteLimit || strings.IndexByte(job.Script, 0) >= 0 {
 			return fmt.Errorf("saved job %q has invalid Bash source", job.ID)
 		}
-		job.Kind = ""
-		job.ProjectName = ""
 		if err := jobDefinitionConflict(loaded, job.Name, ""); err != nil {
 			return fmt.Errorf("saved job %q conflicts with another job", job.ID)
 		}
@@ -169,14 +208,14 @@ func migrateParameterizedJobs(saved *jobsFile) error {
 	manifest := embeddedJobScriptManifest()
 	for i := range saved.Jobs {
 		job := &saved.Jobs[i]
-		definition, known := manifest.LegacyKinds[job.Kind]
-		if !known {
+		legacyKind, exists := storedJobStringMetadata(job, manifest.LegacyKindField)
+		definition, known := manifest.LegacyKinds[legacyKind]
+		if !exists || !known {
 			return fmt.Errorf("saved job %q has an unsupported type", job.ID)
 		}
 		script := embeddedStarterJobScript(definition.ScriptName)
-		legacyFields := map[string]string{"projectName": job.ProjectName}
 		for _, replacement := range definition.Replacements {
-			value, exists := legacyFields[replacement.Field]
+			value, exists := storedJobStringMetadata(job, replacement.Field)
 			value = strings.TrimSpace(value)
 			if !exists || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) < replacement.MinLength || (replacement.MaxLength > 0 && utf8.RuneCountInString(value) > replacement.MaxLength) {
 				return fmt.Errorf("saved job %q has an invalid legacy field", job.ID)
@@ -185,13 +224,28 @@ func migrateParameterizedJobs(saved *jobsFile) error {
 				return fmt.Errorf("saved job %q has an invalid script migration template", job.ID)
 			}
 			script = strings.Replace(script, replacement.Token, shellQuote(value), 1)
+			delete(job.Extra, replacement.Field)
 		}
 		job.Script = script
-		job.Kind = ""
-		job.ProjectName = ""
+		delete(job.Extra, manifest.LegacyKindField)
 	}
 	saved.Version = jobsFileVersion
 	return nil
+}
+
+func storedJobStringMetadata(job *storedJob, field string) (string, bool) {
+	if job.Extra == nil || field == "" {
+		return "", false
+	}
+	raw, exists := job.Extra[field]
+	if !exists {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	return value, true
 }
 
 func shellQuote(value string) string {
