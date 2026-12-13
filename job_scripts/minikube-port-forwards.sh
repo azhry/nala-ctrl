@@ -2,12 +2,24 @@
 set -u
 umask 077
 
-for required in jq; do
+for required in jq tr; do
   if ! command -v "$required" >/dev/null 2>&1; then
     printf '%s is required to inspect local kubectl port-forwards safely.\n' "$required"
     exit 2
   fi
 done
+
+# Native Windows tools commonly emit CRLF even when their stdout is a pipe.
+# Strip only transport carriage returns so jq's JSON and raw values parse the
+# same in Git Bash and on Unix.
+jq(){
+  local output jq_status
+  output=$(command jq "$@")
+  jq_status=$?
+  output=${output//$'\r'/}
+  printf '%s\n' "$output"
+  return "$jq_status"
+}
 
 state_dir=${NALA_JOB_STATE_DIR:-}
 [[ -n "$state_dir" ]] || { printf 'The job state folder is unavailable.\n'; exit 2; }
@@ -37,8 +49,7 @@ state_file="$state_dir/minikube-port-forwards.json"
 
 ps_source=$(cat <<'POWERSHELL'
 $ErrorActionPreference='Stop'
-$r=ConvertFrom-Json ([Console]::In.ReadToEnd())
-if([IntPtr]::Size -ne 8){exit 2}
+if([IntPtr]::Size -ne 8){[Console]::Error.WriteLine('64-bit PowerShell is required.');exit 2}
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -61,10 +72,11 @@ public static class NalaJobNative{
  public sealed class I{public int pid;public long created;public string executable;public string workingDir; }
  static byte[] Read(IntPtr h,IntPtr p,int n){byte[] b=new byte[n];IntPtr r;if(!ReadProcessMemory(h,p,b,n,out r)||r.ToInt64()!=n)throw new InvalidOperationException();return b; }
  static IntPtr Add(IntPtr p,int n){return new IntPtr(checked(p.ToInt64()+n)); }
+ public static bool SamePath(string a,string b){string x=Path.GetFullPath(a),y=Path.GetFullPath(b),xr=Path.GetPathRoot(x),yr=Path.GetPathRoot(y);if(!String.Equals(x,xr,StringComparison.OrdinalIgnoreCase))x=x.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);if(!String.Equals(y,yr,StringComparison.OrdinalIgnoreCase))y=y.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);return String.Equals(x,y,StringComparison.OrdinalIgnoreCase); }
  static I Inspect(IntPtr h,int pid){PBI b;int r;if(NtQueryInformationProcess(h,0,out b,Marshal.SizeOf(typeof(PBI)),out r)!=0||b.Peb==IntPtr.Zero)throw new InvalidOperationException();IntPtr pp=new IntPtr(BitConverter.ToInt64(Read(h,Add(b.Peb,32),8),0));byte[] d=Read(h,Add(pp,56),16);int len=BitConverter.ToUInt16(d,0);long ptr=BitConverter.ToInt64(d,8);if(len<2||len>32766||(len&1)!=0||ptr==0)throw new InvalidOperationException();FT c,e,k,u;if(!GetProcessTimes(h,out c,out e,out k,out u))throw new InvalidOperationException();StringBuilder path=new StringBuilder(32768);int size=path.Capacity;if(!QueryFullProcessImageName(h,0,path,ref size))throw new InvalidOperationException();long fileTime=((long)c.H<<32)|c.L;return new I{pid=pid,created=(fileTime-116444736000000000L)/10000L,executable=path.ToString(),workingDir=Encoding.Unicode.GetString(Read(h,new IntPtr(ptr),len))}; }
  static IntPtr Open(int pid,bool kill){IntPtr h=OpenProcess(0x0400|0x0010|(kill?1u:0u),false,pid);if(h==IntPtr.Zero)throw new InvalidOperationException();return h; }
  public static I Info(int pid){IntPtr h=Open(pid,false);try{return Inspect(h,pid); }finally{CloseHandle(h); }}
- public static bool Stop(int pid,long created,string exe,string cwd){IntPtr h=Open(pid,true);try{I i=Inspect(h,pid);return i.created==created&&String.Equals(i.executable,exe,StringComparison.OrdinalIgnoreCase)&&String.Equals(i.workingDir,cwd,StringComparison.OrdinalIgnoreCase)&&TerminateProcess(h,1); }finally{CloseHandle(h); }}
+ public static bool Stop(int pid,long created,string exe,string cwd){IntPtr h=Open(pid,true);try{I i=Inspect(h,pid);return i.created==created&&String.Equals(i.executable,exe,StringComparison.OrdinalIgnoreCase)&&SamePath(i.workingDir,cwd)&&TerminateProcess(h,1); }finally{CloseHandle(h); }}
  public static string[] Args(string s){int n;IntPtr p=CommandLineToArgvW(s,out n);if(p==IntPtr.Zero)throw new InvalidOperationException();try{string[] a=new string[n];for(int i=0;i<n;i++)a[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(p,i*IntPtr.Size));return a; }finally{LocalFree(p); }}
  public static bool Probe(int port,string address,bool mongo){using(TcpClient c=new TcpClient()){IAsyncResult a=c.BeginConnect(address,port,null,null);if(!a.AsyncWaitHandle.WaitOne(1500))return false;c.EndConnect(a);c.ReceiveTimeout=1500;c.SendTimeout=1500;return !mongo||Mongo(c); }}
   static bool Mongo(TcpClient c){byte[] d=new byte[31];BitConverter.GetBytes(31).CopyTo(d,0);int o=4;d[o++]=16;Encoding.ASCII.GetBytes("hello\0").CopyTo(d,o);o+=6;BitConverter.GetBytes(1).CopyTo(d,o);o+=4;d[o++]=2;Encoding.ASCII.GetBytes("$db\0").CopyTo(d,o);o+=4;BitConverter.GetBytes(6).CopyTo(d,o);o+=4;Encoding.ASCII.GetBytes("admin\0").CopyTo(d,o);d[30]=0;byte[] m=new byte[52];BitConverter.GetBytes(52).CopyTo(m,0);BitConverter.GetBytes(1).CopyTo(m,4);BitConverter.GetBytes(2013).CopyTo(m,12);d.CopyTo(m,21);NetworkStream s=c.GetStream();s.Write(m,0,m.Length);byte[] h=Exact(s,16);int size=BitConverter.ToInt32(h,0);if(size<21||size>65536||BitConverter.ToInt32(h,12)!=2013)return false;byte[] b=Exact(s,size-16);return b.Length>=10&&b[4]==0&&ReadOk(b,5,b.Length); }
@@ -74,9 +86,15 @@ public static class NalaJobNative{
  static int Size(byte t,byte[] d,int p,int end){switch(t){case 1:case 9:case 17:case 18:return 8;case 2:case 13:case 14:case 12:if(p+4>end)return -1;int a=BitConverter.ToInt32(d,p);return a>0&&p+4+a+(t==12?12:0)<=end?4+a+(t==12?12:0):-1;case 3:case 4:case 15:if(p+4>end)return -1;int b=BitConverter.ToInt32(d,p);return b>=5&&p+b<=end?b:-1;case 5:if(p+5>end)return -1;int c=BitConverter.ToInt32(d,p);return c>=0&&p+5+c<=end?5+c:-1;case 6:case 10:case 127:case 255:return 0;case 7:return 12;case 8:return 1;case 11:int x=CString(d,p,end);if(x<0)return -1;int y=CString(d,x,end);return y<0?-1:y-p;case 16:return 4;case 19:return 16;default:return -1; }}
 }
 '@
-function GetArgs($p){$a=@([NalaJobNative]::Args($p.CommandLine));if($a.Count -gt 0 -and [IO.Path]::GetFileName([string]$a[0]) -ieq [IO.Path]::GetFileName([string]$p.ExecutablePath)){$a=@($a|Select-Object -Skip 1)};return ,$a}
-function GetOwners($port){$a=@();foreach($c in @(Get-NetTCPConnection -State Listen -LocalPort ([int]$port) -ErrorAction Stop)){$a += [pscustomobject]@{pid=[int]$c.OwningProcess;address=[string]$c.LocalAddress}};return @($a|Sort-Object pid,address -Unique)}
-try{
+function GetArgs($p){$a=@([NalaJobNative]::Args($p.CommandLine));if($a.Count -gt 0 -and [IO.Path]::GetFileName([string]$a[0]) -ieq [IO.Path]::GetFileName([string]$p.ExecutablePath)){$a=@($a|Select-Object -Skip 1)};return $a}
+function GetOwners($port){$a=@();try{$connections=@(Get-NetTCPConnection -State Listen -LocalPort ([int]$port) -ErrorAction Stop)}catch{if($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound,*'){return @()};throw};foreach($c in $connections){$a += [pscustomobject]@{pid=[int]$c.OwningProcess;address=[string]$c.LocalAddress}};return @($a|Sort-Object pid,address -Unique)}
+[Console]::Out.WriteLine('{"ready":true}');[Console]::Out.Flush()
+while($null -ne ($line=[Console]::In.ReadLine())){
+ if([string]::IsNullOrWhiteSpace($line)){continue}
+ $response=$null
+ try{
+  $r=ConvertFrom-Json $line
+  if($r.action -eq 'exit'){break}
  switch($r.action){
   'scan'{
    $items=@();$errors=@()
@@ -86,29 +104,68 @@ try{
     if($a -cnotcontains 'port-forward'){continue}
     try{$i=[NalaJobNative]::Info([int]$p.ProcessId);if([IO.Path]::GetFileName($i.executable) -inotmatch '^kubectl(\.exe)?$'){throw 'not kubectl'};$items += [pscustomobject]@{pid=$i.pid;created=$i.created;executable=$i.executable;workingDir=$i.workingDir;args=$a}}catch{$errors+='A kubectl process identity could not be verified.'}
    }
-   ConvertTo-Json -InputObject ([pscustomobject]@{items=@($items);errors=@($errors)}) -Compress -Depth 8
+   $response=ConvertTo-Json -InputObject ([pscustomobject]@{items=@($items);errors=@($errors)}) -Compress -Depth 8
   }
-  'owners'{ConvertTo-Json -InputObject @(GetOwners $r.port) -Compress -Depth 4}
-  'probe'{$ok=$false;foreach($a in @($r.addresses)){try{if([NalaJobNative]::Probe([int]$r.localPort,[string]$a,([int]$r.remotePort -eq 27017))){$ok=$true;break}}catch{}};if($ok){'{"healthy":true}'}else{'{"healthy":false}'}}
+  'scan-port'{
+   $items=@();$errors=@();$portOwners=@(GetOwners $r.port)
+   foreach($owner in $portOwners){$ip=$null;if(-not [Net.IPAddress]::TryParse($owner.address,[ref]$ip) -or -not [Net.IPAddress]::IsLoopback($ip)){$errors+='The local port has a non-loopback owner.'}}
+   foreach($owner in @($portOwners|Sort-Object pid -Unique)){
+    $p=Get-CimInstance Win32_Process -Filter "ProcessId=$($owner.pid)";if($null -eq $p){continue}
+    if([string]$p.Name -inotmatch '^kubectl(\.exe)?$'){continue}
+    if([string]::IsNullOrWhiteSpace($p.CommandLine)){$errors+='A kubectl command line could not be inspected.';continue}
+    try{$a=@(GetArgs $p)}catch{$errors+='A kubectl command line could not be inspected.';continue}
+    if($a -cnotcontains 'port-forward'){continue}
+    try{$i=[NalaJobNative]::Info([int]$p.ProcessId);if([IO.Path]::GetFileName($i.executable) -inotmatch '^kubectl(\.exe)?$'){throw 'not kubectl'};$items += [pscustomobject]@{pid=$i.pid;created=$i.created;executable=$i.executable;workingDir=$i.workingDir;args=$a}}catch{$errors+='A kubectl process identity could not be verified.'}
+   }
+   $response=ConvertTo-Json -InputObject ([pscustomobject]@{items=@($items);errors=@($errors)}) -Compress -Depth 8
+  }
+  'owners'{$response=ConvertTo-Json -InputObject @(GetOwners $r.port) -Compress -Depth 4}
+  'probe'{$ok=$false;foreach($a in @($r.addresses)){try{if([NalaJobNative]::Probe([int]$r.localPort,[string]$a,([int]$r.remotePort -eq 27017))){$ok=$true;break}}catch{}};if($ok){$response='{"healthy":true}'}else{$response='{"healthy":false}'} }
   'stop'{
-   $owners=@(GetOwners $r.localPort);foreach($o in $owners){$ip=$null;if($o.pid -ne [int]$r.pid -or -not [Net.IPAddress]::TryParse($o.address,[ref]$ip) -or -not [Net.IPAddress]::IsLoopback($ip)){exit 1}}
-   $p=Get-CimInstance Win32_Process -Filter "ProcessId=$($r.pid)";if($null -eq $p){exit 1}
-   $a=@(GetArgs $p);$e=@($r.args);if($a.Count -ne $e.Count){exit 1};for($i=0;$i -lt $a.Count;$i++){if([string]$a[$i] -cne [string]$e[$i]){exit 1}}
-   $i=[NalaJobNative]::Info([int]$r.pid);if($i.created -ne [long]$r.created -or $i.executable -ine [string]$r.executable -or $i.workingDir -ine [string]$r.workingDir){exit 1}
-   if(-not [NalaJobNative]::Stop([int]$r.pid,[long]$r.created,[string]$r.executable,[string]$r.workingDir)){exit 1};'{"ok":true}'
+   $owners=@(GetOwners $r.localPort);foreach($o in $owners){$ip=$null;if($o.pid -ne [int]$r.pid -or -not [Net.IPAddress]::TryParse($o.address,[ref]$ip) -or -not [Net.IPAddress]::IsLoopback($ip)){throw 'unsafe port owner'}}
+   $p=Get-CimInstance Win32_Process -Filter "ProcessId=$($r.pid)";if($null -eq $p){throw 'process is missing'}
+   $a=@(GetArgs $p);$e=@($r.args);if($a.Count -ne $e.Count){throw 'arguments changed'};for($i=0;$i -lt $a.Count;$i++){if([string]$a[$i] -cne [string]$e[$i]){throw 'arguments changed'}}
+   $i=[NalaJobNative]::Info([int]$r.pid);if($i.created -ne [long]$r.created -or $i.executable -ine [string]$r.executable -or -not [NalaJobNative]::SamePath($i.workingDir,[string]$r.workingDir)){throw 'process identity changed'}
+   if(-not [NalaJobNative]::Stop([int]$r.pid,[long]$r.created,[string]$r.executable,[string]$r.workingDir)){throw 'process could not be stopped'};$response='{"ok":true}'
   }
-  default{exit 2}
+  default{throw 'unsupported action'}
  }
- exit 0
-}catch{[Console]::Error.WriteLine('The local kubectl process identity could not be verified.');exit 2}
+ }catch{[Console]::Error.WriteLine('The local kubectl process identity could not be verified.');$response='{"error":true}'}
+ if($null -ne $response){[Console]::Out.WriteLine($response);[Console]::Out.Flush()}
+}
 POWERSHELL
 )
 
 ps_request(){
-  local request=$1 encoded
-  encoded=$(printf '%s' "$ps_source"|iconv -f UTF-8 -t UTF-16LE|base64|tr -d '\r\n')||return 2
-  printf '%s' "$request"|MSYS2_ARG_CONV_EXCL='*' powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded" 2>/dev/null
+  local request=$1 response
+  [[ -n "$ps_helper_pid" ]]||return 2
+  printf '%s\n' "$request" >&"$ps_helper_in_fd"||return 2
+  IFS= read -r response <&"$ps_helper_out_fd"||return 2
+  response=${response//$'\r'/}
+  printf '%s' "$response"
 }
+ps_start(){
+  local encoded ready
+  encoded=$(printf '%s' "$ps_source"|iconv -f UTF-8 -t UTF-16LE|base64|tr -d '\r\n')||return 2
+  coproc NALA_PS_HELPER { MSYS2_ARG_CONV_EXCL='*' powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded" 2>/dev/null; }
+  ps_helper_pid=${NALA_PS_HELPER_PID:-}
+  ps_helper_in_fd=${NALA_PS_HELPER[1]-}
+  ps_helper_out_fd=${NALA_PS_HELPER[0]-}
+  [[ -n "$ps_helper_pid"&&-n "$ps_helper_in_fd"&&-n "$ps_helper_out_fd" ]]||return 2
+  IFS= read -r ready <&"$ps_helper_out_fd"||return 2
+  ready=${ready//$'\r'/}
+  [[ "$ready" == '{"ready":true}' ]]
+}
+ps_shutdown(){
+  [[ -n "${ps_helper_pid:-}" ]]||return 0
+  printf '%s\n' '{"action":"exit"}' >&"$ps_helper_in_fd" 2>/dev/null||true
+  wait "$ps_helper_pid" 2>/dev/null||true
+  ps_helper_pid=''
+}
+if (( windows_mode ));then
+  trap ps_shutdown EXIT
+  ps_start||{ printf 'PowerShell process inspection could not be started safely.\n';exit 2; }
+fi
 unix_process_start(){
   local pid=$1 stat rest
   [[ -r "/proc/$pid/stat" ]]||return 1
@@ -145,6 +202,15 @@ scan_forwards(){
     items=$(jq -cn --argjson old "$items" --argjson item "$item" '$old+[$item]')||return 2
   done
   jq -cn --argjson items "$items" '{items:$items,errors:[]}'
+}
+scan_port(){
+  local port=$1 request
+  if (( windows_mode ));then
+    request=$(jq -cn --arg p "$port" '{action:"scan-port",port:($p|tonumber)}')||return 2
+    ps_request "$request"
+  else
+    scan_forwards
+  fi
 }
 unix_port_owners(){
   local port=$1 output status pid name address owners='[]' connected=0
@@ -189,18 +255,19 @@ parse_addresses(){
 valid_resource(){ local v=$1 slash;slash=$(printf '%s' "$1"|tr -cd '/');[[ -n "$v"&&"$v" != -*&&"$v" != *..*&&"$v" =~ ^[a-zA-Z0-9._/-]+$&&"$slash" != */*/* ]]; }
 
 parse_args(){
-  local -n a=$1
+  local -n args_ref=$1
   local i arg name value cmd=-1 res='' map='' addr='127.0.0.1,::1'
-  parsed_lp='';parsed_rp='';parsed_addr_json=''
-  for ((i=0;i<${#a[@]};i++));do if [[ "${a[$i]}" == port-forward ]];then ((cmd<0))||return 1;cmd=$i;fi;done
+  parsed_lp='';parsed_rp='';parsed_addr_json='';parsed_kubeconfig=''
+  for ((i=0;i<${#args_ref[@]};i++));do if [[ "${args_ref[$i]}" == port-forward ]];then ((cmd<0))||return 1;cmd=$i;fi;done
   ((cmd>=0))||return 1
-  for ((i=0;i<${#a[@]};i++));do
-    arg=${a[$i]};[[ "$arg" == port-forward ]]&&continue
+  for ((i=0;i<${#args_ref[@]};i++));do
+    arg=${args_ref[$i]};[[ "$arg" == port-forward ]]&&continue
     if [[ "$arg" == -* ]];then
       name=${arg%%=*};value='';[[ "$arg" == *=* ]]&&value=${arg#*=}
       case "$name" in
-       --address)if [[ "$arg" != *=* ]];then ((i+1<${#a[@]}))||return 1;i=$((i+1));value=${a[$i]};fi;[[ -n "$value" ]]||return 1;addr=$value;;
-       --namespace|-n|--context|--kubeconfig|--pod-running-timeout|--request-timeout)if [[ "$arg" != *=* ]];then ((i+1<${#a[@]}))||return 1;i=$((i+1));value=${a[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;;
+       --address)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value" ]]||return 1;addr=$value;;
+       --kubeconfig)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_kubeconfig=$value;;
+       --namespace|-n|--context|--pod-running-timeout|--request-timeout)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;;
        *)return 1;;
       esac
       continue
@@ -214,18 +281,25 @@ parse_args(){
   else return 1;fi
   ((parsed_lp>=1&&parsed_lp<=65535&&parsed_rp>=1&&parsed_rp<=65535))||return 1
   parse_addresses "$addr"||return 1
-  parsed_addr_json=$(printf '%s\n' "${parsed_addresses[@]}"|jq -R .|jq -s .)
+  parsed_addr_json=$(printf '%s\n' "${parsed_addresses[@]}"|jq -R .|jq -cs .)
 }
 
 make_spec(){
   local exe=$1 cwd=$2 args_json=$3 id;local -a a
   mapfile -t a < <(jq -r '.[]'<<<"$args_json");parse_args a||return 1
-  id=$(jq -cn --arg e "$exe" --arg c "$cwd" --argjson a "$args_json" '[$e,$c,$a]|@json')
+  local exe_id=$exe cwd_id=$cwd
+  if (( windows_mode ));then
+    exe_id=$(cygpath -am "$exe")||return 1
+    cwd_id=$(cygpath -am "$cwd")||return 1
+    exe_id=${exe_id,,};cwd_id=${cwd_id,,}
+    if [[ "$cwd_id" != [a-z]:/ ]];then while [[ "$cwd_id" == */ ]];do cwd_id=${cwd_id%/};done;fi
+  fi
+  id=$(jq -cn --arg e "$exe_id" --arg c "$cwd_id" --argjson a "$args_json" '[$e,$c,$a]|@json')
   jq -cn --arg id "$id" --arg e "$exe" --arg c "$cwd" --argjson a "$args_json" --argjson lp "$parsed_lp" --argjson rp "$parsed_rp" --argjson add "$parsed_addr_json" '{id:$id,executable:$e,workingDir:$c,args:$a,localPort:$lp,remotePort:$rp,addresses:$add}'
 }
 discover(){
   local data=$1 item spec;live='[]'
-  jq -e '.items|type=="array" and (.errors|type=="array")' >/dev/null 2>&1<<<"$data"||return 2
+  jq -e '((.items|type)=="array") and ((.errors|type)=="array")' >/dev/null 2>&1<<<"$data"||return 2
   if (( $(jq '.errors|length'<<<"$data")>0 ));then printf 'A kubectl port-forward process could not be verified safely.\n';return 2;fi
   while IFS= read -r item;do
     [[ -n "$item" ]]||continue
@@ -322,13 +396,17 @@ stop_exact(){
   kill "$pid"
 }
 valid_spec(){
-  local s=$1 exe cwd args lp rp addr; jq -e 'type=="object" and (.id|type=="string") and (.executable|type=="string") and (.workingDir|type=="string") and (.args|type=="array" and length>0) and (.localPort|type=="number" and .>=1 and .<=65535) and (.remotePort|type=="number" and .>=1 and .<=65535) and (.addresses|type=="array" and length>0)' >/dev/null 2>&1<<<"$s"||return 1
+  local s=$1 exe cwd args lp rp addr kubeconfig_path; jq -e 'type=="object" and (.id|type=="string") and (.executable|type=="string") and (.workingDir|type=="string") and (.args|type=="array" and length>0) and (.localPort|type=="number" and .>=1 and .<=65535) and (.remotePort|type=="number" and .>=1 and .<=65535) and (.addresses|type=="array" and length>0)' >/dev/null 2>&1<<<"$s"||return 1
   exe=$(jq -r '.executable'<<<"$s");cwd=$(jq -r '.workingDir'<<<"$s");args=$(jq -c '.args'<<<"$s")
   local exe_base=${exe##*/};exe_base=${exe_base##*\\}
   if (( windows_mode ));then [[ "$exe" =~ ^[A-Za-z]:[\\\\/]&&"$cwd" =~ ^[A-Za-z]:[\\\\/] ]]||return 1
   else [[ "$exe" == /*&&"$cwd" == /* ]];fi
   [[ "$exe_base" == kubectl.exe || "$exe_base" == kubectl ]]||return 1
   local -a a;mapfile -t a < <(jq -r '.[]'<<<"$args");parse_args a||return 1
+  if [[ -n "$parsed_kubeconfig" ]];then
+    kubeconfig_path=$(path_to_bash "$parsed_kubeconfig")||return 1
+    [[ -f "$kubeconfig_path" ]]||{ printf 'The kubeconfig for local port %s is missing.\n' "$(jq -r '.localPort'<<<"$s")";return 1; }
+  fi
   lp=$(jq -r '.localPort'<<<"$s");rp=$(jq -r '.remotePort'<<<"$s");addr=$(jq -c '.addresses'<<<"$s")
   [[ "$lp" == "$parsed_lp"&&"$rp" == "$parsed_rp"&&"$addr" == "$parsed_addr_json" ]]
 }
@@ -390,9 +468,12 @@ while IFS= read -r spec;do
   cd "$original_dir"|| { printf 'The job working directory could not be restored.\n';exit 2; }
   started='';ready=0
   for _ in {1..30};do
-    data=$(scan_forwards)||break;discover "$data"||break
+    data=$(scan_port "$port")||break;discover "$data"||break
     found=$(jq -c --arg id "$id" '[.[]|select(.id==$id)]'<<<"$live");fc=$(jq 'length'<<<"$found")
-    if ((fc==1));then started=$(jq -c '.[0]'<<<"$found");printf 'NALA_SCRIPT_CHILD:%s\n' "$(jq -r '.pid'<<<"$started")";if probe "$spec";then ready=1;break;fi
+    if ((fc==1));then
+      started=$(jq -c '.[0]'<<<"$found");printf 'NALA_SCRIPT_CHILD:%s\n' "$(jq -r '.pid'<<<"$started")"
+      os=$(owners "$port")||break
+      if jq -e --argjson p "$(jq -r '.pid'<<<"$started")" 'type=="array" and length>0 and all(.[];.pid==$p and ((.address|startswith("127.")) or .address=="::1"))' >/dev/null 2>&1<<<"$os"&&probe "$spec";then ready=1;break;fi
     elif ((fc>1));then break;fi
     sleep .25
   done

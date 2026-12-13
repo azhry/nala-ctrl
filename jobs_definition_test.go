@@ -171,8 +171,14 @@ func TestParameterizedJobsMigrateToScriptsAndKeepMetadata(t *testing.T) {
 	if health.Name != "Custom health label" || health.Description != "Keep this description." || health.Enabled || health.Schedule != (JobSchedule{IntervalMinutes: 45, OffsetMinutes: 15}) {
 		t.Fatalf("migrated health metadata = %#v", health)
 	}
-	if !strings.Contains(health.Script, "project_name='Nala Labs QA'") || health.LastRun == nil || health.LastRun.ID != "job-run-v2" {
-		t.Fatalf("migrated health source/history = %#v", health)
+	if !strings.Contains(health.Script, "project_name='Nala Labs QA'") {
+		t.Fatalf("migrated health source did not keep the saved project name: %q", health.Script)
+	}
+	if health.LastRun == nil {
+		t.Fatal("migrated health job lost its latest run")
+	}
+	if health.LastRun.ID != "job-run-v2" {
+		t.Fatalf("migrated health last run ID = %q, want job-run-v2", health.LastRun.ID)
 	}
 	if !strings.Contains(byID["minikube-port-forwards"].Script, "NalaJobNative") || !strings.Contains(byID["minikube-port-forwards"].Script, "NALA_SCRIPT_CHILD:") {
 		t.Fatal("Minikube definition did not migrate to Bash source")
@@ -184,6 +190,89 @@ func TestParameterizedJobsMigrateToScriptsAndKeepMetadata(t *testing.T) {
 		t.Fatalf("saved version = %d, want %d", saved.Version, jobsFileVersion)
 	}
 }
+
+func TestOutdatedHealthScriptsRefreshWithoutOverwritingUserEdits(t *testing.T) {
+	manifest := embeddedJobScriptManifest()
+	starters := make(map[string]starterJobDefinition, len(manifest.Starters))
+	for _, starter := range manifest.Starters {
+		starters[starter.ID] = starter
+	}
+	projects := map[string]string{
+		"health-nala-labs":  "nala-labs",
+		"health-nala-svc":   "nala-svc",
+		"health-nala-trace": "nala-trace",
+		"health-nala-grow":  "nala-grow",
+	}
+	saved := jobsFile{Version: scriptJobsFileVersion, Jobs: make([]storedJob, 0, len(projects))}
+	for id, project := range projects {
+		starter, exists := starters[id]
+		if !exists || len(starter.PreviousScriptSHA256) < 2 {
+			t.Fatalf("starter %q does not have both historical line-ending fingerprints", id)
+		}
+		saved.Jobs = append(saved.Jobs, storedJob{ID: id, Script: legacyHealthScript(project)})
+	}
+	refreshOutdatedStarterScripts(&saved)
+	for _, job := range saved.Jobs {
+		starter := starters[job.ID]
+		if want := embeddedStarterJobScript(starter.ScriptName); job.Script != want {
+			t.Errorf("starter %q was not refreshed to current source", job.ID)
+		}
+	}
+
+	starter := starters["health-nala-labs"]
+	userEdit := storedJob{ID: starter.ID, Script: legacyHealthScript("nala-labs") + "# user change\n"}
+	if refreshOutdatedStarterScript(&userEdit, starter) {
+		t.Fatal("a user-edited health script was replaced")
+	}
+	if !strings.HasSuffix(userEdit.Script, "# user change\n") {
+		t.Fatal("the user-edited health script was modified")
+	}
+}
+
+func legacyHealthScript(projectName string) string {
+	return strings.Replace(legacyHealthScriptTemplate, "project_name='nala-labs'", "project_name='"+projectName+"'", 1)
+}
+
+const legacyHealthScriptTemplate = `#!/usr/bin/env bash
+set -u
+
+project_name='nala-labs'
+target_count=0
+health_url=''
+
+while IFS=$'\t' read -r candidate candidate_url; do
+  [[ -n "$candidate" ]] || continue
+  if [[ "${candidate,,}" == "$project_name" ]]; then
+    target_count=$((target_count + 1))
+    health_url=$candidate_url
+  fi
+done <<< "${NALA_JOB_HEALTH_TARGETS:-}"
+
+if (( target_count != 1 )) || [[ -z "$health_url" ]]; then
+  printf 'The loaded backend service for %s is missing or ambiguous.\n' "$project_name"
+  exit 2
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  printf 'curl is required to check the loaded backend service.\n'
+  exit 2
+fi
+
+status=$(curl --noproxy '*' --connect-timeout 2 --max-time 5 --silent --show-error --output /dev/null --write-out '%{http_code}' "$health_url/healthz" 2>/dev/null)
+curl_status=$?
+if (( curl_status != 0 )); then
+  printf 'GET /healthz could not connect or timed out for %s.\n' "$project_name"
+  exit 1
+fi
+
+if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then
+  printf 'GET /healthz returned HTTP %s for %s.\n' "$status" "$project_name"
+  exit 0
+fi
+
+printf 'GET /healthz returned HTTP %s for %s.\n' "$status" "$project_name"
+exit 1
+`
 
 func TestJobDefinitionsPersistEditableBashSource(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "jobs.json")

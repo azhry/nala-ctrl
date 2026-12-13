@@ -16,6 +16,10 @@
       "name": "Nala Labs health",
       "description": "Check the loaded backend service at /healthz.",
       "scriptName": "health-nala-labs.sh",
+      "previousScriptSHA256": [
+        "7282fb0c7133d5b8aa5f0dc027ce8dfd034230b7188b85e99e4c09ff25b15288",
+        "6c08c999c8b683137d7bf2dfae5b607958c97fa6418a11a7e6ecc986e6416e7a"
+      ],
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 10 }
     },
     {
@@ -23,6 +27,10 @@
       "name": "Nala SVC health",
       "description": "Check the loaded backend service at /healthz.",
       "scriptName": "health-nala-svc.sh",
+      "previousScriptSHA256": [
+        "caecf4a401fc5ec35715f12dcee125c57dd00385cb74979e3a5f9cdd40db6e39",
+        "65d5764e550052c8a296eecf5b5ceec4da517d4008a484b9dde41aaad7bbbbb9"
+      ],
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 20 }
     },
     {
@@ -30,6 +38,10 @@
       "name": "Nala Trace health",
       "description": "Check the loaded backend service at /healthz.",
       "scriptName": "health-nala-trace.sh",
+      "previousScriptSHA256": [
+        "b53902979dbe1f7db1f83bd8660968f1727ef61af4f3f86d59a914a858e21c62",
+        "22a459167a4f1b8d7993421085a9785be5386a2fa16799261d965ebb229b8d5a"
+      ],
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 30 }
     },
     {
@@ -37,6 +49,10 @@
       "name": "Nala Grow health",
       "description": "Check the loaded backend service at /healthz.",
       "scriptName": "health-nala-grow.sh",
+      "previousScriptSHA256": [
+        "21c8e254700193ae8f5e655c7160b42dea70b2924729898d4ee0a5332bb551cc",
+        "f415e6bd3ad5e8e4276a16eb1b375bff0cb38f51b4089fb2ceb55d4a8347f82a"
+      ],
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 40 }
     },
     {
@@ -59,7 +75,7 @@
       "scriptName": "health-nala-labs.sh",
       "replacements": [
         {
-          "token": "project_name='nala-labs'",
+          "token": "'nala-labs'",
           "field": "projectName",
           "minLength": 1,
           "maxLength": 120

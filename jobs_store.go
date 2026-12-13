@@ -236,8 +236,8 @@ func migrateParameterizedJobs(saved *jobsFile) error {
 }
 
 // refreshOutdatedStarterScripts updates only exact historical starter-source
-// copies that depended on removed Go helpers. User-edited scripts do not match
-// these fingerprints and remain untouched.
+// copies that use retired job environment contracts or helpers. User-edited
+// scripts do not match these fingerprints and remain untouched.
 func refreshOutdatedStarterScripts(saved *jobsFile) {
 	manifest := embeddedJobScriptManifest()
 	starters := make(map[string]starterJobDefinition, len(manifest.Starters))
@@ -246,17 +246,24 @@ func refreshOutdatedStarterScripts(saved *jobsFile) {
 	}
 	for i := range saved.Jobs {
 		starter, exists := starters[saved.Jobs[i].ID]
-		if !exists || len(starter.PreviousScriptSHA256) == 0 {
-			continue
-		}
-		scriptHash := fmt.Sprintf("%x", sha256.Sum256([]byte(saved.Jobs[i].Script)))
-		for _, previousHash := range starter.PreviousScriptSHA256 {
-			if scriptHash == previousHash {
-				saved.Jobs[i].Script = embeddedStarterJobScript(starter.ScriptName)
-				break
-			}
+		if exists {
+			refreshOutdatedStarterScript(&saved.Jobs[i], starter)
 		}
 	}
+}
+
+func refreshOutdatedStarterScript(job *storedJob, starter starterJobDefinition) bool {
+	if len(starter.PreviousScriptSHA256) == 0 {
+		return false
+	}
+	scriptHash := fmt.Sprintf("%x", sha256.Sum256([]byte(job.Script)))
+	for _, previousHash := range starter.PreviousScriptSHA256 {
+		if scriptHash == previousHash {
+			job.Script = embeddedStarterJobScript(starter.ScriptName)
+			return true
+		}
+	}
+	return false
 }
 
 func storedJobStringMetadata(job *storedJob, field string) (string, bool) {
