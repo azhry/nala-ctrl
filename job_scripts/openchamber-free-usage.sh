@@ -7,15 +7,6 @@ for required in curl jq; do
     exit 2
   fi
 done
-if [[ -z "${NALA_JOB_EXECUTABLE:-}" ]]; then
-  printf 'Nala Ctrl process-safety helpers are unavailable.\n'
-  exit 2
-fi
-job_executable=$NALA_JOB_EXECUTABLE
-if command -v cygpath >/dev/null 2>&1; then
-  job_executable=$(cygpath -u "$job_executable")
-fi
-
 temporary_dir=$(mktemp -d 2>/dev/null)
 if [[ -z "$temporary_dir" || ! -d "$temporary_dir" ]]; then
   printf 'A private temporary folder could not be created.\n'
@@ -40,8 +31,125 @@ urlencode() {
   printf '%s' "$result"
 }
 
+windows_process_query() {
+  local request=$1 encoded status
+  if ! command -v powershell.exe >/dev/null 2>&1 || ! command -v iconv >/dev/null 2>&1 || ! command -v base64 >/dev/null 2>&1; then
+    return 2
+  fi
+  encoded=$(printf '%s' "$windows_process_query_source" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\r\n') || return 2
+  printf '%s' "$request" | MSYS2_ARG_CONV_EXCL='*' powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded"
+  status=$?
+  return "$status"
+}
+
+windows_process_query_source=$(cat <<'POWERSHELL'
+$ErrorActionPreference = 'Stop'
+$request = ConvertFrom-Json ([Console]::In.ReadToEnd())
+function Get-OpenChamberProcess($targetId) {
+  $process = Get-CimInstance Win32_Process -Filter "ProcessId=$targetId"
+  if ($null -eq $process -or [string]::IsNullOrWhiteSpace($process.ExecutablePath)) { return $null }
+  $name = [IO.Path]::GetFileName($process.ExecutablePath)
+  if ($name -ine 'OpenChamber.exe' -and $name -ine 'OpenChamber') { return $null }
+  $created = [Management.ManagementDateTimeConverter]::ToDateTime($process.CreationDate).ToUniversalTime().ToUnixTimeMilliseconds()
+  return [pscustomobject]@{ Pid=[int]$process.ProcessId; Created=[long]$created; Name=$name }
+}
+function Get-LoopbackListeners {
+  $listeners = @()
+  foreach ($connection in @(Get-NetTCPConnection -State Listen -ErrorAction Stop)) {
+    $ip = $null
+    if (-not [Net.IPAddress]::TryParse([string]$connection.LocalAddress, [ref]$ip) -or -not [Net.IPAddress]::IsLoopback($ip)) { continue }
+    $process = Get-OpenChamberProcess ([int]$connection.OwningProcess)
+    if ($null -eq $process) { continue }
+    $address = if ($ip.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { "[$($ip.ToString())]:$($connection.LocalPort)" } else { "$($ip.ToString()):$($connection.LocalPort)" }
+    $listeners += [pscustomobject]@{ pid=$process.Pid; created=$process.Created; address=$address }
+  }
+  return @($listeners | Sort-Object pid,address -Unique)
+}
+try {
+  if ($request.action -eq 'list') {
+    $listeners = @(Get-LoopbackListeners)
+    ConvertTo-Json -InputObject $listeners -Compress -Depth 4
+    exit 0
+  }
+  if ($request.action -eq 'guard') {
+    $target = Get-OpenChamberProcess ([int]$request.pid)
+    if ($null -eq $target -or $target.Created -ne [long]$request.created) { exit 1 }
+    $split = [string]$request.address -split ':(?=[^:]+$)', 2
+    if ($split.Count -ne 2) { exit 1 }
+    $ipText = $split[0].Trim('[',']')
+    $ip = [Net.IPAddress]::Parse($ipText)
+    $port = [int]$split[1]
+    if (-not [Net.IPAddress]::IsLoopback($ip) -or $port -lt 1 -or $port -gt 65535) { exit 1 }
+    $matches = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction Stop | Where-Object { $_.LocalAddress -eq $ipText })
+    if ($matches.Count -eq 0 -or @($matches | Where-Object { [int]$_.OwningProcess -ne [int]$request.pid }).Count -gt 0) { exit 1 }
+    if (@($matches | Where-Object { [int]$_.OwningProcess -eq [int]$request.pid }).Count -eq 0) { exit 1 }
+    $target = Get-OpenChamberProcess ([int]$request.pid)
+    if ($null -eq $target -or $target.Created -ne [long]$request.created) { exit 1 }
+    '{"ok":true}'
+    exit 0
+  }
+  exit 2
+} catch {
+  [Console]::Error.WriteLine('OpenChamber listener identity could not be verified.')
+  exit 2
+}
+POWERSHELL
+)
+
+unix_openchamber_listeners() {
+  local pid command address created
+  command -v lsof >/dev/null 2>&1 || return 2
+  while IFS=$'\t' read -r pid command address; do
+    [[ "$pid" =~ ^[0-9]+$ && -n "$command" && -n "$address" ]] || continue
+    [[ "${command##*/}" == 'OpenChamber' || "${command##*/}" == 'OpenChamber.exe' ]] || continue
+    created=$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [[ -n "$created" ]] || continue
+    printf '%s\t%s\t%s\n' "$pid" "$created" "$address"
+  done < <(lsof -nP -iTCP -sTCP:LISTEN -Fpcn 2>/dev/null | awk 'BEGIN{FS=""} /^p/{pid=substr($0,2)} /^c/{cmd=substr($0,2)} /^n/{name=substr($0,2); if(name ~ /^127\.0\.0\.1:/ || name ~ /^\[::1\]:/ || name ~ /^::1:/){sub(/ \(LISTEN\)$/, "", name); print pid "\t" cmd "\t" name}}')
+}
+
+list_openchamber_listeners() {
+  if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
+    local response status
+    response=$(windows_process_query '{"action":"list"}')
+    status=$?
+    (( status == 0 )) || return "$status"
+    jq -r '.[] | [.pid,.created,.address] | @tsv' <<< "$response"
+  else
+    unix_openchamber_listeners
+  fi
+}
+
 guard_listener() {
-  "$job_executable" internal job openchamber-guard "$target_pid" "$target_created" "$target_address" >/dev/null 2>&1
+  if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
+    windows_process_query "$(jq -cn --arg pid "$target_pid" --arg created "$target_created" --arg address "$target_address" '{action:"guard",pid:$pid,created:$created,address:$address}')" | jq -e '.ok == true' >/dev/null 2>&1
+    return $?
+  fi
+  local current output pid record name address expected_address port found=0
+  port=${target_address##*:}
+  expected_address=${target_address%:*}
+  expected_address=${expected_address#[}
+  expected_address=${expected_address%]}
+  output=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fpn 2>/dev/null) || return 1
+  pid=''
+  while IFS= read -r record; do
+    case "$record" in
+      p*) pid=${record#p} ;;
+      n*)
+        name=${record#n}
+        address=${name%:"$port"}
+        address=${address#[}
+        address=${address%]}
+        if [[ "$address" == "$expected_address" ]]; then
+          [[ "$pid" == "$target_pid" ]] || return 1
+          found=1
+        fi
+        ;;
+    esac
+  done <<< "$output"
+  (( found == 1 )) || return 1
+  current=$(unix_openchamber_listeners | awk -F '\t' -v pid="$target_pid" -v created="$target_created" -v address="$target_address" '$1==pid && $2==created && $3==address {found++} END{print found+0}')
+  [[ "$current" == 1 ]]
 }
 
 request_api() {
@@ -74,6 +182,13 @@ target_pid=''
 target_created=''
 target_address=''
 target_count=0
+selected_target=''
+listeners=$(list_openchamber_listeners)
+listener_status=$?
+if (( listener_status != 0 )); then
+  printf 'OpenChamber loopback listeners could not be inspected.\n'
+  exit 2
+fi
 while IFS=$'\t' read -r candidate_pid candidate_created candidate_address; do
   [[ -n "$candidate_pid" && -n "$candidate_created" && -n "$candidate_address" ]] || continue
   target_pid=$candidate_pid
@@ -87,7 +202,7 @@ while IFS=$'\t' read -r candidate_pid candidate_created candidate_address; do
   fi
   target_count=$((target_count + 1))
   selected_target="$candidate_pid|$candidate_created|$candidate_address"
-done <<< "${NALA_JOB_OPENCHAMBER_LISTENERS:-}"
+done <<< "$listeners"
 
 if (( target_count != 1 )); then
   printf 'OpenChamber loopback API is missing or ambiguous.\n'

@@ -1,0 +1,65 @@
+{
+  "starters": [
+    {
+      "id": "minikube-port-forwards",
+      "name": "Minikube port forwards",
+      "description": "Check and safely recover discovered kubectl port-forwards.",
+      "scriptName": "minikube-port-forwards.sh",
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 0 }
+    },
+    {
+      "id": "health-nala-labs",
+      "name": "Nala Labs health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-labs.sh",
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 10 }
+    },
+    {
+      "id": "health-nala-svc",
+      "name": "Nala SVC health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-svc.sh",
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 20 }
+    },
+    {
+      "id": "health-nala-trace",
+      "name": "Nala Trace health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-trace.sh",
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 30 }
+    },
+    {
+      "id": "health-nala-grow",
+      "name": "Nala Grow health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-grow.sh",
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 40 }
+    },
+    {
+      "id": "openchamber-free-usage",
+      "name": "OpenChamber free usage reset",
+      "description": "Create a scheduled session in the dedicated Nala Ctrl Usage Monitor project using the project-scoped build agent and the default variant of OpenCode Zen's DeepSeek V4.1 Flash Free model. After an explicit free-limit response, watch active sessions using the same model while waiting 30 seconds before retrying, then allow up to three minutes for them to finish. A completed response in another session confirms availability; a successful probe can consume one free request.",
+      "scriptName": "openchamber-free-usage.sh",
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 50 }
+    }
+  ],
+  "legacyKinds": {
+    "minikube-port-forwards": {
+      "scriptName": "minikube-port-forwards.sh"
+    },
+    "project-health": {
+      "scriptName": "health-nala-labs.sh",
+      "replacements": [
+        {
+          "token": "project_name='nala-labs'",
+          "field": "projectName",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      ]
+    },
+    "openchamber-free-usage": {
+      "scriptName": "openchamber-free-usage.sh"
+    }
+  }
+}

@@ -3,20 +3,21 @@ set -u
 
 project_name='nala-trace'
 target_count=0
-health_url=''
-
-while IFS=$'\t' read -r candidate candidate_url; do
-  [[ -n "$candidate" ]] || continue
-  if [[ "${candidate,,}" == "$project_name" ]]; then
+health_port=''
+while IFS=$'\t' read -r candidate_project candidate_service candidate_port; do
+  [[ -n "$candidate_project" ]] || continue
+  candidate_project_lower=$(printf '%s' "$candidate_project" | tr '[:upper:]' '[:lower:]')
+  candidate_service_lower=$(printf '%s' "$candidate_service" | tr '[:upper:]' '[:lower:]')
+  if [[ "$candidate_project_lower" == "$project_name" && "$candidate_service_lower" == backend && "$candidate_port" =~ ^[0-9]{1,5}$ ]] && ((10#$candidate_port >= 1 && 10#$candidate_port <= 65535)); then
     target_count=$((target_count + 1))
-    health_url=$candidate_url
+    health_port=$candidate_port
   fi
-done <<< "${NALA_JOB_HEALTH_TARGETS:-}"
-
-if (( target_count != 1 )) || [[ -z "$health_url" ]]; then
+done <<< "${NALA_JOB_WORKSPACE_SERVICES:-}"
+if (( target_count != 1 )) || [[ -z "$health_port" ]]; then
   printf 'The loaded backend service for %s is missing or ambiguous.\n' "$project_name"
   exit 2
 fi
+health_url="http://127.0.0.1:$health_port"
 
 if ! command -v curl >/dev/null 2>&1; then
   printf 'curl is required to check the loaded backend service.\n'

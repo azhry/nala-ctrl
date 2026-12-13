@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 const (
@@ -23,7 +26,6 @@ const (
 	jobOutputByteLimit  = 24 * 1024
 	jobNameLimit        = 80
 	jobDescriptionLimit = 1000
-	jobProjectNameLimit = 120
 	jobScriptByteLimit  = 64 * 1024
 	jobRunTimeout       = 10 * time.Minute
 )
@@ -63,11 +65,28 @@ type JobRun struct {
 }
 
 type starterJobDefinition struct {
-	id          string
-	name        string
-	description string
-	scriptName  string
-	schedule    JobSchedule
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	ScriptName  string      `json:"scriptName"`
+	Schedule    JobSchedule `json:"schedule"`
+}
+
+type jobScriptReplacement struct {
+	Token     string `json:"token"`
+	Field     string `json:"field"`
+	MinLength int    `json:"minLength,omitempty"`
+	MaxLength int    `json:"maxLength,omitempty"`
+}
+
+type legacyJobScriptDefinition struct {
+	ScriptName   string                 `json:"scriptName"`
+	Replacements []jobScriptReplacement `json:"replacements,omitempty"`
+}
+
+type jobScriptManifest struct {
+	Starters    []starterJobDefinition               `json:"starters"`
+	LegacyKinds map[string]legacyJobScriptDefinition `json:"legacyKinds"`
 }
 
 type manualJobRequest struct {
@@ -78,15 +97,6 @@ type manualJobRequest struct {
 type manualJobResult struct {
 	run JobRun
 	err error
-}
-
-var starterJobDefinitions = []starterJobDefinition{
-	{id: "minikube-port-forwards", name: "Minikube port forwards", description: "Check and safely recover discovered kubectl port-forwards.", scriptName: "minikube-port-forwards.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 0}},
-	{id: "health-nala-labs", name: "Nala Labs health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-labs.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 10}},
-	{id: "health-nala-svc", name: "Nala SVC health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-svc.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 20}},
-	{id: "health-nala-trace", name: "Nala Trace health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-trace.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 30}},
-	{id: "health-nala-grow", name: "Nala Grow health", description: "Check the loaded backend service at /healthz.", scriptName: "health-nala-grow.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 40}},
-	{id: "openchamber-free-usage", name: "OpenChamber free usage reset", description: "Create a scheduled session in the dedicated Nala Ctrl Usage Monitor project using the project-scoped build agent and the default variant of OpenCode Zen's DeepSeek V4.1 Flash Free model. After an explicit free-limit response, watch active sessions using the same model while waiting 30 seconds before retrying, then allow up to three minutes for them to finish. A completed response in another session confirms availability; a successful probe can consume one free request.", scriptName: "openchamber-free-usage.sh", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 50}},
 }
 
 type JobScheduler struct {
@@ -102,13 +112,13 @@ type JobScheduler struct {
 	done             chan struct{}
 	manualRequests   chan manualJobRequest
 	manualRunPending map[string]bool
-	forwardsMu       sync.Mutex
-	forwards         map[string]*managedForward
+	childrenMu       sync.Mutex
+	managedChildren  map[int32]int64
 }
 
 func newJobScheduler(manager *Manager, path string, pathErr error) *JobScheduler {
 	return &JobScheduler{
-		manager: manager, path: path, loadErr: pathErr, forwards: make(map[string]*managedForward),
+		manager: manager, path: path, loadErr: pathErr, managedChildren: make(map[int32]int64),
 		manualRequests: make(chan manualJobRequest), manualRunPending: make(map[string]bool),
 	}
 }
@@ -165,7 +175,7 @@ func (s *JobScheduler) Stop() {
 			<-done
 		}
 	}
-	s.stopManagedForwards()
+	s.stopManagedScriptChildren()
 }
 
 func (s *JobScheduler) GetJobs() ([]Job, error) {
@@ -553,8 +563,8 @@ func (s *JobScheduler) executeJob(ctx context.Context, jobID string) (JobRun, er
 		return JobRun{}, errors.New("the manual job run could not be saved")
 	}
 	s.mu.Unlock()
-	scriptResult := runJobScript(ctx, script, s.jobScriptEnvironment(jobID, jobName))
-	if output, markerErr := s.absorbJobScriptMarkers(jobID, scriptResult.output); markerErr != nil {
+	scriptResult := runJobScript(ctx, script, s.jobScriptEnvironment(jobID, jobName), s.registerManagedScriptChild)
+	if output, markerErr := stripManagedScriptChildMarkers(scriptResult.output); markerErr != nil {
 		scriptResult.status = jobStatusFailed
 		exitCode := 2
 		scriptResult.exitCode = &exitCode
@@ -590,6 +600,60 @@ func (s *JobScheduler) executeJob(ctx context.Context, jobID string) (JobRun, er
 	return run.JobRun, nil
 }
 
+func (s *JobScheduler) registerManagedScriptChild(parentPID, childPID int32, parentCreateTime int64) bool {
+	if parentPID <= 4 || childPID <= 4 || parentPID == childPID || parentCreateTime <= 0 || !processIdentityMatches(parentPID, parentCreateTime) {
+		return false
+	}
+	child, err := process.NewProcess(childPID)
+	if err != nil {
+		return false
+	}
+	childCreateTime, err := child.CreateTime()
+	if err != nil || childCreateTime <= 0 || !processTreeContains(parentPID, parentCreateTime, childPID) || !processIdentityMatches(childPID, childCreateTime) {
+		return false
+	}
+	s.childrenMu.Lock()
+	defer s.childrenMu.Unlock()
+	for pid, created := range s.managedChildren {
+		if !processIdentityMatches(pid, created) {
+			delete(s.managedChildren, pid)
+		}
+	}
+	if existing, exists := s.managedChildren[childPID]; exists && existing != childCreateTime && processIdentityMatches(childPID, existing) {
+		return false
+	}
+	s.managedChildren[childPID] = childCreateTime
+	return true
+}
+
+func (s *JobScheduler) stopManagedScriptChildren() {
+	s.childrenMu.Lock()
+	children := make(map[int32]int64, len(s.managedChildren))
+	for pid, created := range s.managedChildren {
+		children[pid] = created
+	}
+	s.childrenMu.Unlock()
+	for pid, created := range children {
+		if !processIdentityMatches(pid, created) {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			_ = terminateProcessTree(pid, created)
+			continue
+		}
+		if child, err := process.NewProcess(pid); err == nil && processIdentityMatches(pid, created) {
+			_ = child.Kill()
+		}
+	}
+	s.childrenMu.Lock()
+	for pid, created := range children {
+		if s.managedChildren[pid] == created {
+			delete(s.managedChildren, pid)
+		}
+	}
+	s.childrenMu.Unlock()
+}
+
 func valueOrZero(value *int) int {
 	if value == nil {
 		return 0
@@ -604,15 +668,6 @@ func (s *JobScheduler) findJobLocked(id string) *storedJob {
 		}
 	}
 	return nil
-}
-
-func starterJobForID(id string) (starterJobDefinition, bool) {
-	for _, definition := range starterJobDefinitions {
-		if definition.id == id {
-			return definition, true
-		}
-	}
-	return starterJobDefinition{}, false
 }
 
 func newJobRunID() string {

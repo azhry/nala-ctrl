@@ -87,11 +87,6 @@ func runHeadlessCLI(args []string, stdout, stderr io.Writer) (handled bool, exit
 		return false, 0
 	}
 	if args[0] == "internal" {
-		if len(args) > 1 {
-			if handled, exitCode := runJobHelperCLI(args[1:], os.Stdin, stdout, stderr); handled {
-				return true, exitCode
-			}
-		}
 		fmt.Fprintln(stderr, "unsupported internal command")
 		return true, 2
 	}

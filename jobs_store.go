@@ -12,12 +12,10 @@ import (
 )
 
 const (
-	jobsFileVersion              = 3
+	jobsFileVersion              = 4
 	legacyJobsFileVersion        = 1
 	parameterizedJobsFileVersion = 2
-	legacyJobKindMinikube        = "minikube-port-forwards"
-	legacyJobKindHealth          = "project-health"
-	legacyJobKindOpenChamber     = "openchamber-free-usage"
+	scriptJobsFileVersion        = 3
 )
 
 type jobsFile struct {
@@ -26,17 +24,17 @@ type jobsFile struct {
 }
 
 type storedJob struct {
-	ID           string            `json:"id"`
-	Kind         string            `json:"kind,omitempty"`
-	Name         string            `json:"name"`
-	Description  string            `json:"description"`
-	ProjectName  string            `json:"projectName,omitempty"`
-	Script       string            `json:"script,omitempty"`
-	Enabled      bool              `json:"enabled"`
-	Schedule     JobSchedule       `json:"schedule"`
-	NextRunAt    time.Time         `json:"nextRunAt"`
-	Runs         []storedJobRun    `json:"runs"`
-	ForwardSpecs []portForwardSpec `json:"forwardSpecs,omitempty"`
+	ID                 string          `json:"id"`
+	Kind               string          `json:"kind,omitempty"`
+	Name               string          `json:"name"`
+	Description        string          `json:"description"`
+	ProjectName        string          `json:"projectName,omitempty"`
+	Script             string          `json:"script,omitempty"`
+	Enabled            bool            `json:"enabled"`
+	Schedule           JobSchedule     `json:"schedule"`
+	NextRunAt          time.Time       `json:"nextRunAt"`
+	Runs               []storedJobRun  `json:"runs"`
+	LegacyForwardSpecs json.RawMessage `json:"forwardSpecs,omitempty"`
 }
 
 type storedJobRun struct {
@@ -68,7 +66,7 @@ func (s *JobScheduler) loadOrSeedLocked(now time.Time) error {
 	if err := json.Unmarshal(data, &saved); err != nil {
 		return fmt.Errorf("decode saved jobs: %w", err)
 	}
-	if saved.Version != legacyJobsFileVersion && saved.Version != parameterizedJobsFileVersion && saved.Version != jobsFileVersion {
+	if saved.Version != legacyJobsFileVersion && saved.Version != parameterizedJobsFileVersion && saved.Version != scriptJobsFileVersion && saved.Version != jobsFileVersion {
 		return fmt.Errorf("unsupported saved jobs version %d", saved.Version)
 	}
 	if saved.Version == legacyJobsFileVersion {
@@ -131,18 +129,6 @@ func (s *JobScheduler) loadOrSeedLocked(now time.Time) error {
 				job.Runs[i].Output = append(job.Runs[i].Output, "The app closed before the job finished.")
 			}
 		}
-		if len(job.ForwardSpecs) > 128 {
-			return fmt.Errorf("saved job %q has too many port-forward definitions", job.ID)
-		}
-		forwardPorts := make(map[int]bool, len(job.ForwardSpecs))
-		forwardIDs := make(map[string]bool, len(job.ForwardSpecs))
-		for _, spec := range job.ForwardSpecs {
-			if !safeStoredPortForward(spec) || forwardPorts[spec.LocalPort] || forwardIDs[spec.ID] {
-				return fmt.Errorf("saved job %q contains an unsafe port-forward definition", job.ID)
-			}
-			forwardPorts[spec.LocalPort] = true
-			forwardIDs[spec.ID] = true
-		}
 		if job.NextRunAt.IsZero() {
 			job.NextRunAt = nextJobRunAt(job.Schedule, now)
 		} else if !job.NextRunAt.After(now) {
@@ -157,16 +143,20 @@ func (s *JobScheduler) loadOrSeedLocked(now time.Time) error {
 
 // migrateLegacyJobs upgrades version 1 fixed definitions to editable scripts.
 func migrateLegacyJobs(saved *jobsFile) error {
+	starters := make(map[string]starterJobDefinition)
+	for _, starter := range embeddedJobScriptManifest().Starters {
+		starters[starter.ID] = starter
+	}
 	for i := range saved.Jobs {
 		job := &saved.Jobs[i]
-		starter, known := starterJobForID(job.ID)
+		starter, known := starters[job.ID]
 		if !known {
 			return fmt.Errorf("saved job %q is not supported", job.ID)
 		}
-		job.Script = embeddedStarterJobScript(starter.scriptName)
+		job.Script = embeddedStarterJobScript(starter.ScriptName)
 		job.Enabled = true
-		job.Name = starter.name
-		job.Description = starter.description
+		job.Name = starter.Name
+		job.Description = starter.Description
 	}
 	saved.Version = jobsFileVersion
 	return nil
@@ -174,25 +164,29 @@ func migrateLegacyJobs(saved *jobsFile) error {
 
 // migrateParameterizedJobs replaces version 2 kind-based definitions with
 // their corresponding editable starter source while preserving scheduling
-// metadata, forward specifications, run history, and user labels.
+// metadata, run history, and user labels.
 func migrateParameterizedJobs(saved *jobsFile) error {
+	manifest := embeddedJobScriptManifest()
 	for i := range saved.Jobs {
 		job := &saved.Jobs[i]
-		switch job.Kind {
-		case legacyJobKindMinikube:
-			job.Script = embeddedStarterJobScript("minikube-port-forwards.sh")
-		case legacyJobKindHealth:
-			projectName := strings.TrimSpace(job.ProjectName)
-			if projectName == "" || utf8.RuneCountInString(projectName) > jobProjectNameLimit {
-				return fmt.Errorf("saved job %q has an invalid project name", job.ID)
-			}
-			template := embeddedStarterJobScript("health-nala-labs.sh")
-			job.Script = strings.Replace(template, "project_name='nala-labs'", "project_name="+shellQuote(projectName), 1)
-		case legacyJobKindOpenChamber:
-			job.Script = embeddedStarterJobScript("openchamber-free-usage.sh")
-		default:
+		definition, known := manifest.LegacyKinds[job.Kind]
+		if !known {
 			return fmt.Errorf("saved job %q has an unsupported type", job.ID)
 		}
+		script := embeddedStarterJobScript(definition.ScriptName)
+		legacyFields := map[string]string{"projectName": job.ProjectName}
+		for _, replacement := range definition.Replacements {
+			value, exists := legacyFields[replacement.Field]
+			value = strings.TrimSpace(value)
+			if !exists || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) < replacement.MinLength || (replacement.MaxLength > 0 && utf8.RuneCountInString(value) > replacement.MaxLength) {
+				return fmt.Errorf("saved job %q has an invalid legacy field", job.ID)
+			}
+			if replacement.Token == "" || strings.Count(script, replacement.Token) != 1 {
+				return fmt.Errorf("saved job %q has an invalid script migration template", job.ID)
+			}
+			script = strings.Replace(script, replacement.Token, shellQuote(value), 1)
+		}
+		job.Script = script
 		job.Kind = ""
 		job.ProjectName = ""
 	}
@@ -209,12 +203,13 @@ func validJobRunStatus(status string) bool {
 }
 
 func seededJobsFile(now time.Time) jobsFile {
-	state := jobsFile{Version: jobsFileVersion, Jobs: make([]storedJob, 0, len(starterJobDefinitions))}
-	for _, definition := range starterJobDefinitions {
+	definitions := embeddedJobScriptManifest().Starters
+	state := jobsFile{Version: jobsFileVersion, Jobs: make([]storedJob, 0, len(definitions))}
+	for _, definition := range definitions {
 		state.Jobs = append(state.Jobs, storedJob{
-			ID: definition.id, Name: definition.name, Description: definition.description,
-			Script: embeddedStarterJobScript(definition.scriptName), Enabled: true,
-			Schedule: definition.schedule, NextRunAt: nextJobRunAt(definition.schedule, now),
+			ID: definition.ID, Name: definition.Name, Description: definition.Description,
+			Script: embeddedStarterJobScript(definition.ScriptName), Enabled: true,
+			Schedule: definition.Schedule, NextRunAt: nextJobRunAt(definition.Schedule, now),
 			Runs: []storedJobRun{},
 		})
 	}

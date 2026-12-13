@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"embed"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,8 +19,20 @@ import (
 	"github.com/shirou/gopsutil/v4/process"
 )
 
-//go:embed job_scripts/*.sh
+//go:embed job_scripts/*
 var starterJobScripts embed.FS
+
+func embeddedJobScriptManifest() jobScriptManifest {
+	data, err := starterJobScripts.ReadFile("job_scripts/jobs.json")
+	if err != nil {
+		panic(fmt.Sprintf("starter job manifest is missing: %v", err))
+	}
+	var manifest jobScriptManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		panic(fmt.Sprintf("starter job manifest is invalid: %v", err))
+	}
+	return manifest
+}
 
 func embeddedStarterJobScript(name string) string {
 	data, err := starterJobScripts.ReadFile(filepath.ToSlash(filepath.Join("job_scripts", name)))
@@ -40,9 +50,13 @@ type jobScriptResult struct {
 }
 
 type boundedScriptOutput struct {
-	mu        sync.Mutex
-	buffer    bytes.Buffer
-	truncated bool
+	mu          sync.Mutex
+	buffer      bytes.Buffer
+	truncated   bool
+	markerLine  []byte
+	pendingPIDs []int32
+	markerError bool
+	verifyChild func(int32) bool
 }
 
 func (w *boundedScriptOutput) Write(value []byte) (int, error) {
@@ -60,16 +74,56 @@ func (w *boundedScriptOutput) Write(value []byte) (int, error) {
 	} else if len(value) > 0 {
 		w.truncated = true
 	}
+	for _, character := range value {
+		if character == '\n' {
+			line := strings.TrimSuffix(string(w.markerLine), "\r")
+			if strings.HasPrefix(line, scriptChildMarkerPrefix) {
+				pidText := strings.TrimPrefix(line, scriptChildMarkerPrefix)
+				pid, err := strconv.ParseInt(pidText, 10, 32)
+				if err != nil || pid <= 4 {
+					w.markerError = true
+				} else if w.verifyChild == nil {
+					w.pendingPIDs = append(w.pendingPIDs, int32(pid))
+				} else if !w.verifyChild(int32(pid)) {
+					w.markerError = true
+				}
+			}
+			w.markerLine = w.markerLine[:0]
+			continue
+		}
+		if len(w.markerLine) < len(scriptChildMarkerPrefix)+16 {
+			w.markerLine = append(w.markerLine, character)
+		} else {
+			w.markerLine = w.markerLine[:0]
+		}
+	}
 	return len(value), nil
+}
+
+func (w *boundedScriptOutput) setVerifier(verify func(int32) bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.verifyChild = verify
+	for _, pid := range w.pendingPIDs {
+		if verify == nil || !verify(pid) {
+			w.markerError = true
+		}
+	}
+	w.pendingPIDs = nil
 }
 
 func (w *boundedScriptOutput) result() (string, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if strings.HasPrefix(string(w.markerLine), scriptChildMarkerPrefix) {
+		w.markerError = true
+	}
 	return w.buffer.String(), w.truncated
 }
 
-func runJobScript(parent context.Context, script string, environment []string) jobScriptResult {
+const scriptChildMarkerPrefix = "NALA_SCRIPT_CHILD:"
+
+func runJobScript(parent context.Context, script string, environment []string, verifyChild func(int32, int32, int64) bool) jobScriptResult {
 	if _, err := exec.LookPath("bash"); err != nil {
 		return jobScriptResult{status: jobStatusFailed, summary: "Bash could not be found on PATH.", output: []string{"This job was not run because Bash could not be found on PATH."}}
 	}
@@ -91,6 +145,11 @@ func runJobScript(parent context.Context, script string, environment []string) j
 		return jobScriptResult{status: jobStatusFailed, summary: "Bash could not be started.", output: []string{"This job could not be started by Bash."}}
 	}
 	createdAt := jobProcessCreateTime(cmd.Process.Pid)
+	if verifyChild != nil {
+		capture.setVerifier(func(childPID int32) bool {
+			return verifyChild(int32(cmd.Process.Pid), childPID, createdAt)
+		})
+	}
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait() }()
 	var runErr error
@@ -108,6 +167,10 @@ func runJobScript(parent context.Context, script string, environment []string) j
 
 	outputText, truncated := capture.result()
 	output := splitJobOutput(outputText)
+	if capture.markerError {
+		exitCode := 2
+		return jobScriptResult{status: jobStatusFailed, summary: "A script child process could not be verified safely.", exitCode: &exitCode, output: append(output, "A script child process could not be verified safely.")}
+	}
 	if truncated {
 		output = append(output, "Job output was truncated.")
 	}
@@ -167,100 +230,19 @@ func firstJobSummary(output []string, exitCode int) string {
 	return fmt.Sprintf("The Bash script exited with code %d.", exitCode)
 }
 
-func (s *JobScheduler) absorbJobScriptMarkers(jobID string, lines []string) ([]string, error) {
-	if jobID != "minikube-port-forwards" {
-		return lines, nil
-	}
-	var visible []string
-	specs := make(map[string]portForwardSpec)
-	var started []struct {
-		id  string
-		pid int32
-	}
+func stripManagedScriptChildMarkers(lines []string) ([]string, error) {
+	visible := make([]string, 0, len(lines))
 	for _, line := range lines {
-		switch {
-		case strings.HasPrefix(line, "NALA_JOB_FORWARD_SPEC:"):
-			encoded := strings.TrimPrefix(line, "NALA_JOB_FORWARD_SPEC:")
-			data, err := base64.StdEncoding.DecodeString(encoded)
-			if err != nil {
-				return visible, errors.New("the script returned an invalid saved port-forward definition")
+		if strings.HasPrefix(line, scriptChildMarkerPrefix) {
+			pidText := strings.TrimPrefix(line, scriptChildMarkerPrefix)
+			pid, err := strconv.ParseInt(pidText, 10, 32)
+			if err != nil || pid <= 4 {
+				return visible, errors.New("a script child process marker was invalid")
 			}
-			var spec portForwardSpec
-			if json.Unmarshal(data, &spec) != nil || !safeStoredPortForward(spec) {
-				return visible, errors.New("the script returned an unsafe saved port-forward definition")
-			}
-			specs[spec.ID] = spec
-		case strings.HasPrefix(line, "NALA_JOB_FORWARD_STARTED:"):
-			parts := strings.SplitN(strings.TrimPrefix(line, "NALA_JOB_FORWARD_STARTED:"), ":", 2)
-			if len(parts) != 2 {
-				return visible, errors.New("the script returned an invalid port-forward process identity")
-			}
-			pid, err := strconv.ParseInt(parts[1], 10, 32)
-			if err != nil || pid <= 0 {
-				return visible, errors.New("the script returned an invalid port-forward process identity")
-			}
-			started = append(started, struct {
-				id  string
-				pid int32
-			}{id: parts[0], pid: int32(pid)})
-		default:
-			visible = append(visible, line)
+			continue
 		}
+		visible = append(visible, line)
 	}
-	if len(specs) == 0 && len(started) == 0 {
-		return visible, nil
-	}
-
-	live, _ := s.discoverKubectlPortForwards()
-	for _, launched := range started {
-		matchCount := 0
-		for _, forward := range live {
-			if forward.Spec.ID == launched.id && forward.PID == launched.pid {
-				matchCount++
-				s.trackManagedForward(forward)
-			}
-		}
-		if matchCount != 1 {
-			return visible, errors.New("a started kubectl port-forward did not match one verified process")
-		}
-	}
-
-	s.mu.Lock()
-	saved := s.findJobLocked(jobID)
-	if saved == nil {
-		s.mu.Unlock()
-		return visible, errors.New("the port-forward job was removed while it was running")
-	}
-	previous := append([]portForwardSpec(nil), saved.ForwardSpecs...)
-	byID := make(map[string]portForwardSpec, len(previous)+len(specs))
-	byPort := make(map[int]string, len(previous)+len(specs))
-	for _, spec := range previous {
-		byID[spec.ID] = spec
-		byPort[spec.LocalPort] = spec.ID
-	}
-	for id, spec := range specs {
-		if current, exists := byID[id]; exists && !reflect.DeepEqual(current, spec) {
-			s.mu.Unlock()
-			return visible, errors.New("the script changed a saved port-forward identity")
-		}
-		if existingID, exists := byPort[spec.LocalPort]; exists && existingID != spec.ID {
-			s.mu.Unlock()
-			return visible, errors.New("the script returned conflicting mappings for one local port")
-		}
-		byID[id] = spec
-		byPort[spec.LocalPort] = id
-	}
-	saved.ForwardSpecs = make([]portForwardSpec, 0, len(byID))
-	for _, spec := range byID {
-		saved.ForwardSpecs = append(saved.ForwardSpecs, spec)
-	}
-	sort.Slice(saved.ForwardSpecs, func(i, j int) bool { return saved.ForwardSpecs[i].LocalPort < saved.ForwardSpecs[j].LocalPort })
-	if err := writeJobsFile(s.path, s.state); err != nil {
-		saved.ForwardSpecs = previous
-		s.mu.Unlock()
-		return visible, errors.New("the port-forward definitions could not be saved")
-	}
-	s.mu.Unlock()
 	return visible, nil
 }
 
@@ -311,85 +293,43 @@ func (s *JobScheduler) jobScriptEnvironment(jobID, jobName string) []string {
 		"NALA_JOB_NAME=" + jobName,
 		"NALA_JOB_STATE_DIR=" + filepath.Dir(s.path),
 	}
-	if executable, err := os.Executable(); err == nil {
-		environment = append(environment, "NALA_JOB_EXECUTABLE="+executable)
-	}
-	if s.manager == nil {
-		return s.addScriptIntegrationEnvironment(environment, jobID)
-	}
-
-	type target struct {
-		project string
-		url     string
-	}
-	targets := make([]target, 0)
-	s.manager.mu.RLock()
-	for _, service := range s.manager.services {
-		if !strings.EqualFold(service.Name, "backend") || service.Port == nil || *service.Port < 1 || *service.Port > 65535 {
-			continue
+	if s.manager != nil {
+		type workspaceService struct {
+			projectName string
+			serviceName string
+			port        string
 		}
-		project, ok := s.manager.projects[service.ProjectID]
-		if !ok || strings.ContainsAny(project.Name, "\t\r\n") {
-			continue
+		services := make([]workspaceService, 0)
+		s.manager.mu.RLock()
+		for _, service := range s.manager.services {
+			project, ok := s.manager.projects[service.ProjectID]
+			if !ok {
+				continue
+			}
+			if strings.ContainsAny(project.Name+service.Name, "\t\r\n") {
+				continue
+			}
+			port := ""
+			if service.Port != nil {
+				port = strconv.Itoa(*service.Port)
+			}
+			services = append(services, workspaceService{projectName: project.Name, serviceName: service.Name, port: port})
 		}
-		targets = append(targets, target{project: project.Name, url: fmt.Sprintf("http://127.0.0.1:%d", *service.Port)})
-	}
-	s.manager.mu.RUnlock()
-	sort.Slice(targets, func(i, j int) bool {
-		if strings.EqualFold(targets[i].project, targets[j].project) {
-			return targets[i].url < targets[j].url
+		s.manager.mu.RUnlock()
+		sort.Slice(services, func(i, j int) bool {
+			if strings.EqualFold(services[i].projectName, services[j].projectName) {
+				if strings.EqualFold(services[i].serviceName, services[j].serviceName) {
+					return services[i].port < services[j].port
+				}
+				return strings.ToLower(services[i].serviceName) < strings.ToLower(services[j].serviceName)
+			}
+			return strings.ToLower(services[i].projectName) < strings.ToLower(services[j].projectName)
+		})
+		var snapshot strings.Builder
+		for _, service := range services {
+			fmt.Fprintf(&snapshot, "%s\t%s\t%s\n", service.projectName, service.serviceName, service.port)
 		}
-		return strings.ToLower(targets[i].project) < strings.ToLower(targets[j].project)
-	})
-	var encoded strings.Builder
-	for _, item := range targets {
-		encoded.WriteString(item.project)
-		encoded.WriteByte('\t')
-		encoded.WriteString(item.url)
-		encoded.WriteByte('\n')
-	}
-	environment = append(environment, "NALA_JOB_HEALTH_TARGETS="+encoded.String())
-	return s.addScriptIntegrationEnvironment(environment, jobID)
-}
-
-func (s *JobScheduler) addScriptIntegrationEnvironment(environment []string, jobID string) []string {
-	switch jobID {
-	case "minikube-port-forwards":
-		s.mu.RLock()
-		job := s.findJobLocked(jobID)
-		var saved []portForwardSpec
-		if job != nil {
-			saved = append([]portForwardSpec(nil), job.ForwardSpecs...)
-		}
-		s.mu.RUnlock()
-		if saved == nil {
-			saved = []portForwardSpec{}
-		}
-		live, issues := s.discoverKubectlPortForwards()
-		liveJSON := make([]livePortForward, len(live))
-		copy(liveJSON, live)
-		if liveJSON == nil {
-			liveJSON = []livePortForward{}
-		}
-		if data, err := json.Marshal(saved); err == nil {
-			environment = append(environment, "NALA_JOB_SAVED_FORWARD_SPECS="+string(data))
-		}
-		if data, err := json.Marshal(liveJSON); err == nil {
-			environment = append(environment, "NALA_JOB_LIVE_FORWARD_RECORDS="+string(data))
-		}
-		if len(issues) > 0 {
-			environment = append(environment, "NALA_JOB_FORWARD_DISCOVERY_ERRORS="+strings.Join(issues, "\n"))
-		}
-	case "openchamber-free-usage":
-		listeners, err := findOpenChamberListenerCandidates()
-		if err != nil {
-			return environment
-		}
-		var encoded strings.Builder
-		for _, listener := range listeners {
-			fmt.Fprintf(&encoded, "%d\t%d\t%s\n", listener.pid, listener.createTime, listener.address)
-		}
-		environment = append(environment, "NALA_JOB_OPENCHAMBER_LISTENERS="+encoded.String())
+		environment = append(environment, "NALA_JOB_WORKSPACE_SERVICES="+snapshot.String())
 	}
 	return environment
 }

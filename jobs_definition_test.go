@@ -79,7 +79,7 @@ func TestJobsFileMigratesLegacyDefinitionsAndKeepsDeletions(t *testing.T) {
 		t.Fatalf("migrated %d jobs, want 1", len(jobs))
 	}
 	migrated := jobs[0]
-	if !migrated.Enabled || !strings.Contains(migrated.Script, "kubectl-forward-ready") {
+	if !migrated.Enabled || !strings.Contains(migrated.Script, "NalaJobNative") || !strings.Contains(migrated.Script, "NALA_SCRIPT_CHILD:") {
 		t.Fatalf("migrated definition = %#v, want an enabled editable Minikube script", migrated)
 	}
 	if migrated.Name != "Minikube port forwards" || migrated.Description == "Old description" {
@@ -174,10 +174,10 @@ func TestParameterizedJobsMigrateToScriptsAndKeepMetadata(t *testing.T) {
 	if !strings.Contains(health.Script, "project_name='Nala Labs QA'") || health.LastRun == nil || health.LastRun.ID != "job-run-v2" {
 		t.Fatalf("migrated health source/history = %#v", health)
 	}
-	if !strings.Contains(byID["minikube-port-forwards"].Script, "kubectl-forward-ready") {
+	if !strings.Contains(byID["minikube-port-forwards"].Script, "NalaJobNative") || !strings.Contains(byID["minikube-port-forwards"].Script, "NALA_SCRIPT_CHILD:") {
 		t.Fatal("Minikube definition did not migrate to Bash source")
 	}
-	if !strings.Contains(byID["openchamber-free-usage"].Script, "openchamber-guard") {
+	if !strings.Contains(byID["openchamber-free-usage"].Script, "guard_listener") {
 		t.Fatal("OpenChamber definition did not migrate to Bash source")
 	}
 	if saved := readTestJobsFile(t, path); saved.Version != jobsFileVersion {
