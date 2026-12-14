@@ -257,7 +257,7 @@ valid_resource(){ local v=$1 slash;slash=$(printf '%s' "$1"|tr -cd '/');[[ -n "$
 parse_args(){
   local -n args_ref=$1
   local i arg name value cmd=-1 res='' map='' addr='127.0.0.1,::1'
-  parsed_lp='';parsed_rp='';parsed_addr_json='';parsed_kubeconfig=''
+  parsed_lp='';parsed_rp='';parsed_addr_json='';parsed_kubeconfig='';parsed_context='';parsed_namespace='';parsed_resource=''
   for ((i=0;i<${#args_ref[@]};i++));do if [[ "${args_ref[$i]}" == port-forward ]];then ((cmd<0))||return 1;cmd=$i;fi;done
   ((cmd>=0))||return 1
   for ((i=0;i<${#args_ref[@]};i++));do
@@ -267,7 +267,9 @@ parse_args(){
       case "$name" in
        --address)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value" ]]||return 1;addr=$value;;
        --kubeconfig)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_kubeconfig=$value;;
-       --namespace|-n|--context|--pod-running-timeout|--request-timeout)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;;
+       --namespace|-n)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_namespace=$value;;
+       --context)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_context=$value;;
+       --pod-running-timeout|--request-timeout)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;;
        *)return 1;;
       esac
       continue
@@ -276,6 +278,7 @@ parse_args(){
     if [[ -z "$res" ]];then res=$arg;elif [[ -z "$map" ]];then map=$arg;else return 1;fi
   done
   valid_resource "$res"||return 1
+  parsed_resource=$res
   if [[ "$map" =~ ^([0-9]{1,5}):([0-9]{1,5})$ ]];then parsed_lp=${BASH_REMATCH[1]};parsed_rp=${BASH_REMATCH[2]}
   elif [[ "$map" =~ ^[0-9]{1,5}$ ]];then parsed_lp=$map;parsed_rp=$map
   else return 1;fi
@@ -396,21 +399,81 @@ stop_exact(){
   kill "$pid"
 }
 valid_spec(){
-  local s=$1 exe cwd args lp rp addr kubeconfig_path; jq -e 'type=="object" and (.id|type=="string") and (.executable|type=="string") and (.workingDir|type=="string") and (.args|type=="array" and length>0) and (.localPort|type=="number" and .>=1 and .<=65535) and (.remotePort|type=="number" and .>=1 and .<=65535) and (.addresses|type=="array" and length>0)' >/dev/null 2>&1<<<"$s"||return 1
+  local s=$1 exe cwd args lp rp addr; jq -e 'type=="object" and (.id|type=="string") and (.executable|type=="string") and (.workingDir|type=="string") and (.args|type=="array" and length>0) and (.localPort|type=="number" and .>=1 and .<=65535) and (.remotePort|type=="number" and .>=1 and .<=65535) and (.addresses|type=="array" and length>0) and ((.recoveredFrom? // "")|type=="string")' >/dev/null 2>&1<<<"$s"||return 1
   exe=$(jq -r '.executable'<<<"$s");cwd=$(jq -r '.workingDir'<<<"$s");args=$(jq -c '.args'<<<"$s")
   local exe_base=${exe##*/};exe_base=${exe_base##*\\}
   if (( windows_mode ));then [[ "$exe" =~ ^[A-Za-z]:[\\\\/]&&"$cwd" =~ ^[A-Za-z]:[\\\\/] ]]||return 1
   else [[ "$exe" == /*&&"$cwd" == /* ]];fi
   [[ "$exe_base" == kubectl.exe || "$exe_base" == kubectl ]]||return 1
   local -a a;mapfile -t a < <(jq -r '.[]'<<<"$args");parse_args a||return 1
-  if [[ -n "$parsed_kubeconfig" ]];then
-    kubeconfig_path=$(path_to_bash "$parsed_kubeconfig")||return 1
-    [[ -f "$kubeconfig_path" ]]||{ printf 'The kubeconfig for local port %s is missing.\n' "$(jq -r '.localPort'<<<"$s")";return 1; }
-  fi
   lp=$(jq -r '.localPort'<<<"$s");rp=$(jq -r '.remotePort'<<<"$s");addr=$(jq -c '.addresses'<<<"$s")
   [[ "$lp" == "$parsed_lp"&&"$rp" == "$parsed_rp"&&"$addr" == "$parsed_addr_json" ]]
 }
 path_to_bash(){ if (( windows_mode ));then cygpath -u "$1";else printf '%s' "$1";fi; }
+resolve_missing_kubeconfig(){
+  local s=$1 exe cwd kubeconfig_path contexts_output profile_output profile context result target expected candidate='' matches=0 reachable=0 query_errors=0 old_id recovered_from rebuilt_json new_spec i arg status
+  local -a a profile_names configured_contexts contexts rebuilt namespace_arg=()
+  mapfile -t a < <(jq -r '.args[]'<<<"$s");parse_args a||return 1
+  recovered_from=$(jq -r '.recoveredFrom // empty'<<<"$s")
+  [[ -n "$parsed_kubeconfig"||-n "$recovered_from" ]]||{ printf '%s' "$s";return 0; }
+  exe=$(path_to_bash "$(jq -r '.executable'<<<"$s")")||return 1
+  cwd=$(path_to_bash "$(jq -r '.workingDir'<<<"$s")")||return 1
+  if [[ -n "$parsed_kubeconfig" ]];then
+    kubeconfig_path=$(path_to_bash "$parsed_kubeconfig")||return 1
+    [[ "$kubeconfig_path" == /* ]]||kubeconfig_path="$cwd/$kubeconfig_path"
+    [[ -f "$kubeconfig_path"&&-z "$recovered_from" ]]&&{ printf '%s' "$s";return 0; }
+  fi
+  [[ -x "$exe"&&-d "$cwd" ]]||return 1
+  target=$parsed_resource;expected=${target##*/}
+  profile_output=$(minikube profile list -o json 2>/dev/null)||return 1
+  jq -e 'type=="object" and (.valid|type=="array")' >/dev/null 2>&1<<<"$profile_output"||return 1
+  mapfile -t profile_names < <(jq -r '.valid[]?|.Name // empty'<<<"$profile_output")
+  ((${#profile_names[@]}>0))||return 1
+  contexts_output=$(cd "$cwd"&&MSYS2_ARG_CONV_EXCL='*' "$exe" config get-contexts -o name 2>/dev/null)||return 1
+  mapfile -t configured_contexts<<<"$contexts_output"
+  if [[ -n "$parsed_context"&&-z "$recovered_from" ]];then
+    for profile in "${profile_names[@]}";do [[ "$parsed_context" == "$profile" ]]&&contexts+=("$parsed_context");done
+  else
+    for profile in "${profile_names[@]}";do
+      for context in "${configured_contexts[@]}";do
+        context=${context%$'\r'}
+        [[ -n "$context"&&"$context" == "$profile" ]]&&contexts+=("$context")
+      done
+    done
+  fi
+  ((${#contexts[@]}>0))||return 1
+  [[ -n "$parsed_namespace" ]]&&namespace_arg=(--namespace "$parsed_namespace")
+  for context in "${contexts[@]}";do
+    context=${context%$'\r'}
+    [[ -n "$context" ]]||continue
+    if result=$(cd "$cwd"&&MSYS2_ARG_CONV_EXCL='*' "$exe" --context "$context" get "$target" "${namespace_arg[@]}" -o name --request-timeout=5s 2>&1);then
+      result=${result%$'\r'}
+      if [[ -z "$result" ]];then reachable=$((reachable+1));
+      elif [[ "$result" != *$'\n'*&&"${result##*/}" == "$expected" ]];then candidate=$context;matches=$((matches+1));
+      else query_errors=$((query_errors+1));fi
+    elif [[ "$result" == *"(NotFound)"* ]];then
+      reachable=$((reachable+1))
+    elif [[ "$result" != *"Unable to connect to the server"*&&"$result" != *"The connection to the server"*&&"$result" != *"no such host"*&&"$result" != *"dial tcp"*&&"$result" != *"i/o timeout"*&&"$result" != *"context deadline exceeded"*&&"$result" != *"request timed out"* ]];then
+      query_errors=$((query_errors+1))
+    fi
+  done
+  if ((matches==0&&reachable>0&&query_errors==0));then return 3;fi
+  ((matches==1&&query_errors==0))||return 1
+  mapfile -t a < <(jq -r '.args[]'<<<"$s");rebuilt=()
+  for ((i=0;i<${#a[@]};i++));do
+    arg=${a[$i]}
+    if [[ "$arg" == --kubeconfig ]];then ((i+1<${#a[@]}))||return 1;i=$((i+1));continue;fi
+    [[ "$arg" == --kubeconfig=* ]]&&continue
+    if [[ -n "$recovered_from"&&"$arg" == --context ]];then ((i+1<${#a[@]}))||return 1;i=$((i+1));continue;fi
+    [[ -n "$recovered_from"&&"$arg" == --context=* ]]&&continue
+    if [[ "$arg" == port-forward&&(-z "$parsed_context"||-n "$recovered_from") ]];then rebuilt+=(--context "$candidate");fi
+    rebuilt+=("$arg")
+  done
+  rebuilt_json=$(printf '%s\n' "${rebuilt[@]}"|jq -R .|jq -cs .)||return 1
+  old_id=$(jq -r '.recoveredFrom // .id'<<<"$s")
+  new_spec=$(make_spec "$(jq -r '.executable'<<<"$s")" "$(jq -r '.workingDir'<<<"$s")" "$rebuilt_json")||return 1
+  jq -cn --argjson spec "$new_spec" --arg old "$old_id" '$spec+{recoveredFrom:$old}'
+}
 save_state(){ local data=$1 tmp="$state_file.tmp.$$";printf '%s\n' "$data">"$tmp"&&chmod 600 "$tmp" 2>/dev/null||return 1;mv -f "$tmp" "$state_file"; }
 
 saved='[]'
@@ -429,6 +492,7 @@ if [[ -f "$jobs_file" ]];then
     [[ "$(jq -r '.localPort'<<<"$legacy")" == "$(jq -r '.localPort'<<<"$rebuilt")" && "$(jq -r '.remotePort'<<<"$legacy")" == "$(jq -r '.remotePort'<<<"$rebuilt")" && "$(jq -c '.addresses'<<<"$legacy")" == "$(jq -c '.addresses'<<<"$rebuilt")" ]]|| { printf 'An older saved port-forward mapping did not match its command.\n';exit 2; }
     legacy_specs=$(jq -cn --argjson all "$legacy_specs" --argjson spec "$rebuilt" '$all+[$spec]')||exit 2
   done<<<"$(jq -c '.[]'<<<"$legacy_raw")"
+  legacy_specs=$(jq -cn --argjson current "$saved" --argjson old "$legacy_specs" '[ $old[] as $item | select(all($current[]; (.recoveredFrom // "") != $item.id)) | $item]')|| { printf 'Existing Minikube port-forward state could not be reconciled.\n';exit 2; }
 fi
 saved=$(jq -cn --argjson current "$saved" --argjson legacy "$legacy_specs" '[$current[],$legacy[]]|unique_by(.id)|sort_by(.localPort)')||exit 2
 (( $(jq 'length'<<<"$saved")<=128 ))|| { printf 'Saved Minikube port-forward state contains too many definitions.\n';exit 2; }
@@ -444,9 +508,11 @@ if (( ! windows_mode ))&&! command -v python3 >/dev/null 2>&1&&jq -e 'any(.[];.r
 save_state "$specs"|| { printf 'Minikube job state could not be saved.\n';exit 2; }
 if [[ "$(jq 'length'<<<"$specs")" == 0 ]];then printf 'No eligible kubectl port-forwards are currently configured.\n';exit 0;fi
 
+healthy_count=0;restarted_count=0;skipped_count=0
 while IFS= read -r spec;do
   [[ -n "$spec" ]]||continue
   id=$(jq -r '.id'<<<"$spec");port=$(jq -r '.localPort'<<<"$spec");remote=$(jq -r '.remotePort'<<<"$spec")
+  recovered_from=$(jq -r '.recoveredFrom // empty'<<<"$spec")
   matches=$(jq -c --arg id "$id" '[.[]|select(.id==$id)]'<<<"$live_specs");mc=$(jq 'length'<<<"$matches")
   if ((mc>1));then printf 'Local port %s has multiple matching kubectl processes; no process was changed.\n' "$port";exit 2;fi
   os=$(owners "$port")|| { printf 'Local port %s could not be inspected.\n' "$port";exit 2; }
@@ -456,11 +522,24 @@ while IFS= read -r spec;do
   current='';if ((mc==1));then current=$(jq -c '.[0]'<<<"$matches");fi
   if ((mc==1&&oc==1));then [[ "$(jq -r '.[0].pid'<<<"$os")" == "$(jq -r '.pid'<<<"$current")" ]]|| { printf 'Local port %s belongs to another process and was left untouched.\n' "$port";exit 2; }
   elif ((oc>0));then printf 'Local port %s belongs to another process and was left untouched.\n' "$port";exit 2;fi
-  if ((mc==1&&oc==1))&&probe "$spec";then printf 'Loopback port %s to remote port %s is healthy.\n' "$port" "$remote";continue;fi
+  if ((mc==1&&oc==1))&&[[ -z "$recovered_from" ]]&&probe "$spec";then printf 'Loopback port %s to remote port %s is healthy.\n' "$port" "$remote";healthy_count=$((healthy_count+1));continue;fi
+  if launch_spec=$(resolve_missing_kubeconfig "$spec");then
+    :
+  else
+    status=$?
+    if ((status==3));then
+      if [[ -n "$recovered_from" ]]&&((mc==1));then stop_exact "$current" "$spec"|| { printf 'The stale recovered forward on local port %s could not be stopped safely.\n' "$port";exit 2; };fi
+      printf 'The saved target for local port %s was not found in any responsive Minikube context; the mapping was skipped.\n' "$port";skipped_count=$((skipped_count+1));continue
+    fi
+    printf 'The saved kubeconfig for local port %s could not be resolved safely; no process was changed.\n' "$port";exit 2
+  fi
+  launch_id=$(jq -r '.id'<<<"$launch_spec")
+  [[ "$launch_id" == "$id" ]]||printf 'Recovered the saved mapping for local port %s from its unique configured context.\n' "$port"
+  if [[ "$launch_id" == "$id" ]]&&((mc==1&&oc==1))&&probe "$launch_spec";then printf 'Loopback port %s to remote port %s is healthy.\n' "$port" "$remote";healthy_count=$((healthy_count+1));continue;fi
   if ((mc==1));then stop_exact "$current" "$spec"|| { printf 'Local port %s process identity changed; it was left untouched.\n' "$port";exit 2; };fi
   free=0;for _ in {1..50};do os=$(owners "$port")|| { printf 'Local port %s could not be rechecked.\n' "$port";exit 2; };if [[ "$(jq '[.[].pid]|unique|length'<<<"$os")" == 0 ]];then free=1;break;fi;sleep .1;done
   ((free))|| { printf 'Local port %s is still occupied; no process was started.\n' "$port";exit 2; }
-  exe=$(path_to_bash "$(jq -r '.executable'<<<"$spec")");cwd=$(path_to_bash "$(jq -r '.workingDir'<<<"$spec")");mapfile -t args < <(jq -r '.args[]'<<<"$spec")
+  exe=$(path_to_bash "$(jq -r '.executable'<<<"$launch_spec")");cwd=$(path_to_bash "$(jq -r '.workingDir'<<<"$launch_spec")");mapfile -t args < <(jq -r '.args[]'<<<"$launch_spec")
   [[ -x "$exe"&&-d "$cwd"&&${#args[@]} -gt 0 ]]|| { printf 'Saved kubectl command or working directory is unavailable.\n';exit 2; }
   original_dir=$PWD
   cd "$cwd"|| { printf 'Saved kubectl working directory is unavailable.\n';exit 2; }
@@ -469,15 +548,19 @@ while IFS= read -r spec;do
   started='';ready=0
   for _ in {1..30};do
     data=$(scan_port "$port")||break;discover "$data"||break
-    found=$(jq -c --arg id "$id" '[.[]|select(.id==$id)]'<<<"$live");fc=$(jq 'length'<<<"$found")
+    found=$(jq -c --arg id "$launch_id" '[.[]|select(.id==$id)]'<<<"$live");fc=$(jq 'length'<<<"$found")
     if ((fc==1));then
       started=$(jq -c '.[0]'<<<"$found");printf 'NALA_SCRIPT_CHILD:%s\n' "$(jq -r '.pid'<<<"$started")"
       os=$(owners "$port")||break
-      if jq -e --argjson p "$(jq -r '.pid'<<<"$started")" 'type=="array" and length>0 and all(.[];.pid==$p and ((.address|startswith("127.")) or .address=="::1"))' >/dev/null 2>&1<<<"$os"&&probe "$spec";then ready=1;break;fi
+      if jq -e --argjson p "$(jq -r '.pid'<<<"$started")" 'type=="array" and length>0 and all(.[];.pid==$p and ((.address|startswith("127.")) or .address=="::1"))' >/dev/null 2>&1<<<"$os"&&probe "$launch_spec";then ready=1;break;fi
     elif ((fc>1));then break;fi
     sleep .25
   done
-  if ((ready==0));then [[ -z "$started" ]]||stop_exact "$started" "$spec" >/dev/null 2>&1||true;printf 'The restarted forward on local port %s did not become healthy.\n' "$port";exit 2;fi
+  if ((ready==0));then [[ -z "$started" ]]||stop_exact "$started" "$launch_spec" >/dev/null 2>&1||true;printf 'The restarted forward on local port %s did not become healthy.\n' "$port";exit 2;fi
+  specs=$(jq -cn --argjson all "$specs" --arg id "$id" --argjson s "$launch_spec" '[ $all[] | select(.id!=$id and .localPort!=$s.localPort) ] + [$s] | unique_by(.id) | sort_by(.localPort)')|| { stop_exact "$started" "$launch_spec" >/dev/null 2>&1||true;printf 'The recovered port-forward state could not be saved.\n';exit 2; }
+  save_state "$specs"|| { stop_exact "$started" "$launch_spec" >/dev/null 2>&1||true;printf 'The recovered port-forward state could not be saved.\n';exit 2; }
   printf 'Restarted the port-forward on local port %s using its saved mapping.\n' "$port"
+  restarted_count=$((restarted_count+1))
 done<<<"$(jq -c '.[]'<<<"$specs")"
+printf 'Minikube port-forward check complete: %s healthy, %s restarted, %s unavailable targets skipped.\n' "$healthy_count" "$restarted_count" "$skipped_count"
 exit 0
