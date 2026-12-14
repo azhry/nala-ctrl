@@ -229,6 +229,37 @@ func TestOutdatedHealthScriptsRefreshWithoutOverwritingUserEdits(t *testing.T) {
 	}
 }
 
+func TestKnownLegacyJobScriptHashesRemainRegistered(t *testing.T) {
+	manifest := embeddedJobScriptManifest()
+	starters := make(map[string]starterJobDefinition, len(manifest.Starters))
+	for _, starter := range manifest.Starters {
+		starters[starter.ID] = starter
+	}
+
+	legacyHashes := map[string]string{
+		"minikube-port-forwards": "6fca8d289c3a48bae1802978d937c7406be8da955820f81d7630b1ab2c8400f9",
+		"openchamber-free-usage": "222b2543c00873d06151af835c9b52655601cb82badbb5fc0f28030f986224b0",
+	}
+	for id, legacyHash := range legacyHashes {
+		starter, exists := starters[id]
+		if !exists {
+			t.Errorf("starter %q is missing from the job manifest", id)
+			continue
+		}
+
+		registered := false
+		for _, previousHash := range starter.PreviousScriptSHA256 {
+			if previousHash == legacyHash {
+				registered = true
+				break
+			}
+		}
+		if !registered {
+			t.Errorf("starter %q does not register observed legacy script hash %s", id, legacyHash)
+		}
+	}
+}
+
 func legacyHealthScript(projectName string) string {
 	return strings.Replace(legacyHealthScriptTemplate, "project_name='nala-labs'", "project_name='"+projectName+"'", 1)
 }
