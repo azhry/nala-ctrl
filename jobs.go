@@ -6,25 +6,28 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"strconv"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 const (
-	jobStatusHealthy          = "healthy"
-	jobStatusUnhealthy        = "unhealthy"
-	jobStatusFailed           = "failed"
-	jobStatusRunning          = "running"
-	jobHistoryLimit           = 50
-	jobRecentRunsLimit        = 15
-	jobOutputLineLimit        = 200
-	jobOutputByteLimit        = 24 * 1024
-	openChamberFreeUsageJobID = "openchamber-free-usage"
+	jobStatusHealthy    = "healthy"
+	jobStatusUnhealthy  = "unhealthy"
+	jobStatusFailed     = "failed"
+	jobStatusRunning    = "running"
+	jobHistoryLimit     = 50
+	jobRecentRunsLimit  = 15
+	jobOutputLineLimit  = 200
+	jobOutputByteLimit  = 24 * 1024
+	jobNameLimit        = 80
+	jobDescriptionLimit = 1000
+	jobScriptByteLimit  = 64 * 1024
+	jobRunTimeout       = 10 * time.Minute
 )
 
 type JobSchedule struct {
@@ -36,9 +39,19 @@ type Job struct {
 	ID          string      `json:"id"`
 	Name        string      `json:"name"`
 	Description string      `json:"description"`
+	Script      string      `json:"script"`
+	Enabled     bool        `json:"enabled"`
 	Schedule    JobSchedule `json:"schedule"`
 	NextRunAt   time.Time   `json:"nextRunAt"`
 	LastRun     *JobRun     `json:"lastRun,omitempty"`
+}
+
+type JobDefinitionInput struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	Script      string      `json:"script"`
+	Enabled     bool        `json:"enabled"`
+	Schedule    JobSchedule `json:"schedule"`
 }
 
 type JobRun struct {
@@ -48,33 +61,44 @@ type JobRun struct {
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 	Status     string     `json:"status"`
 	Summary    string     `json:"summary"`
+	ExitCode   *int       `json:"exitCode,omitempty"`
 }
 
-type jobDefinition struct {
-	id          string
-	name        string
-	description string
-	projectName string
-	schedule    JobSchedule
+type starterJobDefinition struct {
+	ID                   string      `json:"id"`
+	Name                 string      `json:"name"`
+	Description          string      `json:"description"`
+	ScriptName           string      `json:"scriptName"`
+	PreviousScriptSHA256 []string    `json:"previousScriptSHA256,omitempty"`
+	Schedule             JobSchedule `json:"schedule"`
+}
+
+type jobScriptReplacement struct {
+	Token     string `json:"token"`
+	Field     string `json:"field"`
+	MinLength int    `json:"minLength,omitempty"`
+	MaxLength int    `json:"maxLength,omitempty"`
+}
+
+type legacyJobScriptDefinition struct {
+	ScriptName   string                 `json:"scriptName"`
+	Replacements []jobScriptReplacement `json:"replacements,omitempty"`
+}
+
+type jobScriptManifest struct {
+	Starters        []starterJobDefinition               `json:"starters"`
+	LegacyKindField string                               `json:"legacyKindField"`
+	LegacyKinds     map[string]legacyJobScriptDefinition `json:"legacyKinds"`
 }
 
 type manualJobRequest struct {
-	definition jobDefinition
-	result     chan manualJobResult
+	jobID  string
+	result chan manualJobResult
 }
 
 type manualJobResult struct {
 	run JobRun
 	err error
-}
-
-var defaultJobDefinitions = []jobDefinition{
-	{id: "minikube-port-forwards", name: "Minikube port forwards", description: "Check and safely recover discovered kubectl port-forwards.", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 0}},
-	{id: "health-nala-labs", name: "Nala Labs health", description: "Check the loaded backend service at /healthz.", projectName: "nala-labs", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 10}},
-	{id: "health-nala-svc", name: "Nala SVC health", description: "Check the loaded backend service at /healthz.", projectName: "nala-svc", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 20}},
-	{id: "health-nala-trace", name: "Nala Trace health", description: "Check the loaded backend service at /healthz.", projectName: "nala-trace", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 30}},
-	{id: "health-nala-grow", name: "Nala Grow health", description: "Check the loaded backend service at /healthz.", projectName: "nala-grow", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 40}},
-	{id: openChamberFreeUsageJobID, name: "OpenChamber free usage reset", description: "Create a scheduled session in the dedicated Nala Ctrl Usage Monitor project using the project-scoped build agent and the default variant of OpenCode Zen's DeepSeek V4.1 Flash Free model. After an explicit free-limit response, watch active sessions using the same model while waiting 30 seconds before retrying, then allow up to three minutes for them to finish. A completed response in another session confirms availability; a successful probe can consume one free request.", schedule: JobSchedule{IntervalMinutes: 60, OffsetMinutes: 50}},
 }
 
 type JobScheduler struct {
@@ -90,13 +114,13 @@ type JobScheduler struct {
 	done             chan struct{}
 	manualRequests   chan manualJobRequest
 	manualRunPending map[string]bool
-	forwardsMu       sync.Mutex
-	forwards         map[string]*managedForward
+	childrenMu       sync.Mutex
+	managedChildren  map[int32]int64
 }
 
 func newJobScheduler(manager *Manager, path string, pathErr error) *JobScheduler {
 	return &JobScheduler{
-		manager: manager, path: path, loadErr: pathErr, forwards: make(map[string]*managedForward),
+		manager: manager, path: path, loadErr: pathErr, managedChildren: make(map[int32]int64),
 		manualRequests: make(chan manualJobRequest), manualRunPending: make(map[string]bool),
 	}
 }
@@ -153,7 +177,7 @@ func (s *JobScheduler) Stop() {
 			<-done
 		}
 	}
-	s.stopManagedForwards()
+	s.stopManagedScriptChildren()
 }
 
 func (s *JobScheduler) GetJobs() ([]Job, error) {
@@ -164,29 +188,33 @@ func (s *JobScheduler) GetJobs() ([]Job, error) {
 	}
 	jobs := make([]Job, 0, len(s.state.Jobs))
 	for _, saved := range s.state.Jobs {
-		job := Job{
-			ID: saved.ID, Name: saved.Name, Description: saved.Description,
-			Schedule: saved.Schedule, NextRunAt: saved.NextRunAt,
-		}
-		if len(saved.Runs) > 0 {
-			last := saved.Runs[len(saved.Runs)-1].JobRun
-			job.LastRun = &last
-		}
-		jobs = append(jobs, job)
+		jobs = append(jobs, jobFromStored(saved))
 	}
 	return jobs, nil
 }
 
-func (s *JobScheduler) RunJobNow(jobID string) (JobRun, error) {
-	definition, exists := definitionForID(jobID)
-	if !exists {
-		return JobRun{}, errors.New("job was not found")
+func jobFromStored(saved storedJob) Job {
+	job := Job{
+		ID: saved.ID, Name: saved.Name, Description: saved.Description,
+		Script: saved.Script, Enabled: saved.Enabled,
+		Schedule: saved.Schedule, NextRunAt: saved.NextRunAt,
 	}
+	if len(saved.Runs) > 0 {
+		last := saved.Runs[len(saved.Runs)-1].JobRun
+		job.LastRun = &last
+	}
+	return job
+}
 
+func (s *JobScheduler) RunJobNow(jobID string) (JobRun, error) {
 	s.mu.Lock()
 	if s.loadErr != nil {
 		s.mu.Unlock()
 		return JobRun{}, errors.New("saved jobs could not be run")
+	}
+	if s.findJobLocked(jobID) == nil {
+		s.mu.Unlock()
+		return JobRun{}, errors.New("job was not found")
 	}
 	if s.cancel == nil || s.ctx == nil || s.ctx.Err() != nil {
 		s.mu.Unlock()
@@ -200,7 +228,7 @@ func (s *JobScheduler) RunJobNow(jobID string) (JobRun, error) {
 	ctx := s.ctx
 	s.mu.Unlock()
 
-	request := manualJobRequest{definition: definition, result: make(chan manualJobResult, 1)}
+	request := manualJobRequest{jobID: jobID, result: make(chan manualJobResult, 1)}
 	select {
 	case s.manualRequests <- request:
 	case <-ctx.Done():
@@ -257,8 +285,40 @@ func (s *JobScheduler) GetJobRunLog(jobID, runID string) ([]string, error) {
 	return nil, errors.New("job run was not found")
 }
 
-func (s *JobScheduler) UpdateJobSchedule(jobID string, schedule JobSchedule) (Job, error) {
-	if err := validateJobSchedule(schedule); err != nil {
+func (s *JobScheduler) CreateJob(input JobDefinitionInput) (Job, error) {
+	normalized, err := normalizeJobDefinition(input)
+	if err != nil {
+		return Job{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return Job{}, errors.New("saved jobs could not be updated")
+	}
+	if err := jobDefinitionConflict(s.state.Jobs, normalized.Name, ""); err != nil {
+		return Job{}, err
+	}
+	jobID := newJobID()
+	for s.findJobLocked(jobID) != nil {
+		jobID = newJobID()
+	}
+	saved := storedJob{
+		ID: jobID, Name: normalized.Name, Description: normalized.Description, Script: normalized.Script,
+		Enabled: normalized.Enabled, Schedule: normalized.Schedule,
+		NextRunAt: nextJobRunAt(normalized.Schedule, time.Now()), Runs: []storedJobRun{},
+	}
+	previous := s.state.Jobs
+	s.state.Jobs = append(append([]storedJob{}, previous...), saved)
+	if err := writeJobsFile(s.path, s.state); err != nil {
+		s.state.Jobs = previous
+		return Job{}, errors.New("the job could not be saved")
+	}
+	return jobFromStored(saved), nil
+}
+
+func (s *JobScheduler) UpdateJob(jobID string, input JobDefinitionInput) (Job, error) {
+	normalized, err := normalizeJobDefinition(input)
+	if err != nil {
 		return Job{}, err
 	}
 	s.mu.Lock()
@@ -270,21 +330,109 @@ func (s *JobScheduler) UpdateJobSchedule(jobID string, schedule JobSchedule) (Jo
 	if saved == nil {
 		return Job{}, errors.New("job was not found")
 	}
-	previousSchedule := saved.Schedule
-	previousNextRun := saved.NextRunAt
-	saved.Schedule = schedule
-	saved.NextRunAt = nextJobRunAt(schedule, time.Now())
+	if err := jobDefinitionConflict(s.state.Jobs, normalized.Name, jobID); err != nil {
+		return Job{}, err
+	}
+	previous := *saved
+	saved.Name = normalized.Name
+	saved.Description = normalized.Description
+	saved.Script = normalized.Script
+	saved.Enabled = normalized.Enabled
+	if previous.Schedule != normalized.Schedule || (!previous.Enabled && normalized.Enabled) || saved.NextRunAt.IsZero() {
+		saved.NextRunAt = nextJobRunAt(normalized.Schedule, time.Now())
+	}
+	saved.Schedule = normalized.Schedule
 	if err := writeJobsFile(s.path, s.state); err != nil {
-		saved.Schedule = previousSchedule
-		saved.NextRunAt = previousNextRun
-		return Job{}, errors.New("the job schedule could not be saved")
+		*saved = previous
+		return Job{}, errors.New("the job could not be saved")
 	}
-	job := Job{ID: saved.ID, Name: saved.Name, Description: saved.Description, Schedule: saved.Schedule, NextRunAt: saved.NextRunAt}
-	if len(saved.Runs) > 0 {
-		last := saved.Runs[len(saved.Runs)-1].JobRun
-		job.LastRun = &last
+	return jobFromStored(*saved), nil
+}
+
+func (s *JobScheduler) DeleteJob(jobID string) error {
+	if !s.runMu.TryLock() {
+		return errors.New("a job is running; wait for the current run to finish before deleting it")
 	}
-	return job, nil
+	defer s.runMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return errors.New("saved jobs could not be updated")
+	}
+	index := -1
+	for i := range s.state.Jobs {
+		if s.state.Jobs[i].ID == jobID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return errors.New("job was not found")
+	}
+	if s.manualRunPending[jobID] {
+		return errors.New("this job has a manual run pending; wait for it to finish before deleting it")
+	}
+	for _, run := range s.state.Jobs[index].Runs {
+		if run.Status == jobStatusRunning {
+			return errors.New("this job is running; wait for the run to finish before deleting it")
+		}
+	}
+	previous := s.state.Jobs
+	s.state.Jobs = append(append([]storedJob{}, previous[:index]...), previous[index+1:]...)
+	if err := writeJobsFile(s.path, s.state); err != nil {
+		s.state.Jobs = previous
+		return errors.New("the job could not be deleted")
+	}
+	return nil
+}
+
+func normalizeJobDefinition(input JobDefinitionInput) (JobDefinitionInput, error) {
+	normalized := JobDefinitionInput{Enabled: input.Enabled, Schedule: input.Schedule, Script: input.Script}
+	normalized.Name = strings.TrimSpace(input.Name)
+	if normalized.Name == "" {
+		return JobDefinitionInput{}, errors.New("a job name is required")
+	}
+	if utf8.RuneCountInString(normalized.Name) > jobNameLimit {
+		return JobDefinitionInput{}, fmt.Errorf("keep the job name to %d characters or fewer", jobNameLimit)
+	}
+	normalized.Description = strings.TrimSpace(input.Description)
+	if utf8.RuneCountInString(normalized.Description) > jobDescriptionLimit {
+		return JobDefinitionInput{}, fmt.Errorf("keep the job description to %d characters or fewer", jobDescriptionLimit)
+	}
+	if strings.TrimSpace(normalized.Script) == "" {
+		return JobDefinitionInput{}, errors.New("a Bash script is required")
+	}
+	if len(normalized.Script) > jobScriptByteLimit {
+		return JobDefinitionInput{}, fmt.Errorf("keep the Bash script to %d bytes or fewer", jobScriptByteLimit)
+	}
+	if strings.IndexByte(normalized.Script, 0) >= 0 {
+		return JobDefinitionInput{}, errors.New("the Bash script contains a null byte")
+	}
+	if err := validateJobSchedule(normalized.Schedule); err != nil {
+		return JobDefinitionInput{}, err
+	}
+	return normalized, nil
+}
+
+func jobDefinitionConflict(jobs []storedJob, name, excludeID string) error {
+	for _, job := range jobs {
+		if job.ID == excludeID {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(job.Name), strings.TrimSpace(name)) {
+			return fmt.Errorf("a job named %q already exists", name)
+		}
+	}
+	return nil
+}
+
+func newJobID() string {
+	var value [8]byte
+	if _, err := rand.Read(value[:]); err == nil {
+		return "job-" + hex.EncodeToString(value[:])
+	}
+	return fmt.Sprintf("job-%d", time.Now().UnixNano())
 }
 
 func validateJobSchedule(schedule JobSchedule) error {
@@ -335,14 +483,14 @@ func (s *JobScheduler) loop(ctx context.Context, done chan struct{}) {
 			s.runDue(ctx, now)
 		case request := <-s.manualRequests:
 			if ctx.Err() != nil {
-				s.clearManualRunPending(request.definition.id)
+				s.clearManualRunPending(request.jobID)
 				request.result <- manualJobResult{err: errors.New("job scheduler stopped before the manual run could start")}
 				return
 			}
 			s.runMu.Lock()
-			run, err := s.executeJob(ctx, request.definition)
+			run, err := s.executeJob(ctx, request.jobID)
 			s.runMu.Unlock()
-			s.clearManualRunPending(request.definition.id)
+			s.clearManualRunPending(request.jobID)
 			request.result <- manualJobResult{run: run, err: err}
 		}
 	}
@@ -351,7 +499,7 @@ func (s *JobScheduler) loop(ctx context.Context, done chan struct{}) {
 func (s *JobScheduler) runDue(ctx context.Context, now time.Time) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	var due []jobDefinition
+	var due []string
 	s.mu.Lock()
 	if s.loadErr != nil {
 		s.mu.Unlock()
@@ -364,14 +512,12 @@ func (s *JobScheduler) runDue(ctx context.Context, now time.Time) {
 		if job.NextRunAt.IsZero() || job.NextRunAt.After(now) {
 			continue
 		}
-		definition, ok := definitionForID(job.ID)
-		if !ok {
-			continue
-		}
 		previousNextRuns[job.ID] = job.NextRunAt
 		job.NextRunAt = advanceJobRunAt(job.Schedule, job.NextRunAt, now)
-		due = append(due, definition)
 		changed = true
+		if job.Enabled {
+			due = append(due, job.ID)
+		}
 	}
 	if changed {
 		if err := writeJobsFile(s.path, s.state); err != nil {
@@ -386,24 +532,25 @@ func (s *JobScheduler) runDue(ctx context.Context, now time.Time) {
 		}
 	}
 	s.mu.Unlock()
-	sortJobDefinitions(due)
-	for _, definition := range due {
+	for _, jobID := range due {
 		if ctx.Err() != nil {
 			return
 		}
-		_, _ = s.executeJob(ctx, definition)
+		_, _ = s.executeJob(ctx, jobID)
 	}
 }
 
-func (s *JobScheduler) executeJob(ctx context.Context, definition jobDefinition) (JobRun, error) {
+func (s *JobScheduler) executeJob(ctx context.Context, jobID string) (JobRun, error) {
 	started := time.Now()
-	run := storedJobRun{JobRun: JobRun{ID: newJobRunID(), JobID: definition.id, StartedAt: started, Status: jobStatusRunning, Summary: "The check is running."}}
+	run := storedJobRun{JobRun: JobRun{ID: newJobRunID(), JobID: jobID, StartedAt: started, Status: jobStatusRunning, Summary: "The check is running."}}
 	s.mu.Lock()
-	saved := s.findJobLocked(definition.id)
+	saved := s.findJobLocked(jobID)
 	if saved == nil {
 		s.mu.Unlock()
 		return JobRun{}, errors.New("job was not found")
 	}
+	script := saved.Script
+	jobName := saved.Name
 	previousRuns := saved.Runs
 	saved.Runs = append(saved.Runs, run)
 	if len(saved.Runs) > jobHistoryLimit {
@@ -416,20 +563,27 @@ func (s *JobScheduler) executeJob(ctx context.Context, definition jobDefinition)
 		return JobRun{}, errors.New("the manual job run could not be saved")
 	}
 	s.mu.Unlock()
-	var output []string
-	if definition.id == openChamberFreeUsageJobID {
-		run.Status, run.Summary, output = runOpenChamberFreeUsageCheck(ctx)
-	} else if definition.projectName != "" {
-		run.Status, run.Summary, output = s.runProjectHealthCheck(ctx, definition.projectName)
+	scriptResult := runJobScript(ctx, script, s.jobScriptEnvironment(jobID, jobName), s.registerManagedScriptChild)
+	if output, markerErr := stripManagedScriptChildMarkers(scriptResult.output); markerErr != nil {
+		scriptResult.status = jobStatusFailed
+		exitCode := 2
+		scriptResult.exitCode = &exitCode
+		scriptResult.output = append(output, markerErr.Error())
+		scriptResult.summary = markerErr.Error()
 	} else {
-		run.Status, run.Summary, output = s.runMinikubePortForwardCheck(ctx)
+		scriptResult.output = output
+		scriptResult.summary = firstJobSummary(output, valueOrZero(scriptResult.exitCode))
 	}
+	run.Status = scriptResult.status
+	run.Summary = scriptResult.summary
+	run.ExitCode = scriptResult.exitCode
+	run.Output = scriptResult.output
 	finished := time.Now()
 	run.FinishedAt = &finished
-	run.Output = boundJobOutput(output)
+	run.Output = boundJobOutput(run.Output)
 	s.mu.Lock()
 	var saveErr error
-	if saved := s.findJobLocked(definition.id); saved != nil {
+	if saved := s.findJobLocked(jobID); saved != nil {
 		for i := range saved.Runs {
 			if saved.Runs[i].ID == run.ID {
 				saved.Runs[i] = run
@@ -446,57 +600,65 @@ func (s *JobScheduler) executeJob(ctx context.Context, definition jobDefinition)
 	return run.JobRun, nil
 }
 
-func (s *JobScheduler) runProjectHealthCheck(ctx context.Context, projectName string) (string, string, []string) {
-	spec, err := s.manager.loadedBackendService(projectName)
-	if err != nil || spec.Port == nil || *spec.Port < 1 || *spec.Port > 65535 {
-		return jobStatusFailed, "The loaded backend service or its configured port could not be resolved.", []string{"Backend service unavailable or missing a valid configured port."}
+func (s *JobScheduler) registerManagedScriptChild(parentPID, childPID int32, parentCreateTime int64) bool {
+	if parentPID <= 4 || childPID <= 4 || parentPID == childPID || parentCreateTime <= 0 || !processIdentityMatches(parentPID, parentCreateTime) {
+		return false
 	}
-	address := "http://127.0.0.1:" + strconv.Itoa(*spec.Port) + "/healthz"
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	child, err := process.NewProcess(childPID)
 	if err != nil {
-		return jobStatusFailed, "The local health check could not be created.", []string{"Could not create the local health check request."}
+		return false
 	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	response, err := client.Do(request)
-	if err != nil {
-		return jobStatusUnhealthy, "The backend health endpoint did not respond.", []string{"GET /healthz could not connect or timed out."}
+	childCreateTime, err := child.CreateTime()
+	if err != nil || childCreateTime <= 0 || !processTreeContains(parentPID, parentCreateTime, childPID) || !processIdentityMatches(childPID, childCreateTime) {
+		return false
 	}
-	defer response.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return jobStatusUnhealthy, fmt.Sprintf("The backend health endpoint returned HTTP %d.", response.StatusCode), []string{fmt.Sprintf("GET /healthz returned HTTP %d.", response.StatusCode)}
+	s.childrenMu.Lock()
+	defer s.childrenMu.Unlock()
+	for pid, created := range s.managedChildren {
+		if !processIdentityMatches(pid, created) {
+			delete(s.managedChildren, pid)
+		}
 	}
-	return jobStatusHealthy, fmt.Sprintf("The backend health endpoint returned HTTP %d.", response.StatusCode), []string{fmt.Sprintf("GET /healthz returned HTTP %d.", response.StatusCode)}
+	if existing, exists := s.managedChildren[childPID]; exists && existing != childCreateTime && processIdentityMatches(childPID, existing) {
+		return false
+	}
+	s.managedChildren[childPID] = childCreateTime
+	return true
 }
 
-func (m *Manager) loadedBackendService(projectName string) (projectSpec, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	var projectID string
-	for id, project := range m.projects {
-		if strings.EqualFold(project.Name, projectName) {
-			if projectID != "" {
-				return projectSpec{}, errors.New("project name is ambiguous")
-			}
-			projectID = id
+func (s *JobScheduler) stopManagedScriptChildren() {
+	s.childrenMu.Lock()
+	children := make(map[int32]int64, len(s.managedChildren))
+	for pid, created := range s.managedChildren {
+		children[pid] = created
+	}
+	s.childrenMu.Unlock()
+	for pid, created := range children {
+		if !processIdentityMatches(pid, created) {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			_ = terminateProcessTree(pid, created)
+			continue
+		}
+		if child, err := process.NewProcess(pid); err == nil && processIdentityMatches(pid, created) {
+			_ = child.Kill()
 		}
 	}
-	if projectID == "" {
-		return projectSpec{}, errors.New("project is not loaded")
-	}
-	var backend projectSpec
-	for _, spec := range m.services {
-		if spec.ProjectID == projectID && strings.EqualFold(spec.Name, "backend") {
-			if backend.ID != "" {
-				return projectSpec{}, errors.New("backend service is ambiguous")
-			}
-			backend = spec
+	s.childrenMu.Lock()
+	for pid, created := range children {
+		if s.managedChildren[pid] == created {
+			delete(s.managedChildren, pid)
 		}
 	}
-	if backend.ID == "" {
-		return projectSpec{}, errors.New("backend service is not configured")
+	s.childrenMu.Unlock()
+}
+
+func valueOrZero(value *int) int {
+	if value == nil {
+		return 0
 	}
-	return backend, nil
+	return *value
 }
 
 func (s *JobScheduler) findJobLocked(id string) *storedJob {
@@ -506,25 +668,6 @@ func (s *JobScheduler) findJobLocked(id string) *storedJob {
 		}
 	}
 	return nil
-}
-
-func definitionForID(id string) (jobDefinition, bool) {
-	for _, definition := range defaultJobDefinitions {
-		if definition.id == id {
-			return definition, true
-		}
-	}
-	return jobDefinition{}, false
-}
-
-func sortJobDefinitions(definitions []jobDefinition) {
-	for i := 0; i < len(definitions); i++ {
-		for j := i + 1; j < len(definitions); j++ {
-			if definitions[j].schedule.OffsetMinutes < definitions[i].schedule.OffsetMinutes {
-				definitions[i], definitions[j] = definitions[j], definitions[i]
-			}
-		}
-	}
 }
 
 func newJobRunID() string {

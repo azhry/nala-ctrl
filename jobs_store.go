@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,9 +9,15 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-const jobsFileVersion = 1
+const (
+	jobsFileVersion              = 4
+	legacyJobsFileVersion        = 1
+	parameterizedJobsFileVersion = 2
+	scriptJobsFileVersion        = 3
+)
 
 type jobsFile struct {
 	Version int         `json:"version"`
@@ -18,13 +25,58 @@ type jobsFile struct {
 }
 
 type storedJob struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Description  string            `json:"description"`
-	Schedule     JobSchedule       `json:"schedule"`
-	NextRunAt    time.Time         `json:"nextRunAt"`
-	Runs         []storedJobRun    `json:"runs"`
-	ForwardSpecs []portForwardSpec `json:"forwardSpecs,omitempty"`
+	ID          string                     `json:"id"`
+	Name        string                     `json:"name"`
+	Description string                     `json:"description"`
+	Script      string                     `json:"script,omitempty"`
+	Enabled     bool                       `json:"enabled"`
+	Schedule    JobSchedule                `json:"schedule"`
+	NextRunAt   time.Time                  `json:"nextRunAt"`
+	Runs        []storedJobRun             `json:"runs"`
+	Extra       map[string]json.RawMessage `json:"-"`
+}
+
+func (job *storedJob) UnmarshalJSON(data []byte) error {
+	type storedJobFields storedJob
+	var fields storedJobFields
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*job = storedJob(fields)
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	known := []string{"id", "name", "description", "script", "enabled", "schedule", "nextRunAt", "runs"}
+	for key := range extra {
+		for _, field := range known {
+			if strings.EqualFold(key, field) {
+				delete(extra, key)
+				break
+			}
+		}
+	}
+	job.Extra = extra
+	return nil
+}
+
+func (job storedJob) MarshalJSON() ([]byte, error) {
+	type storedJobFields storedJob
+	data, err := json.Marshal(storedJobFields(job))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range job.Extra {
+		if _, exists := fields[key]; exists {
+			continue
+		}
+		fields[key] = value
+	}
+	return json.Marshal(fields)
 }
 
 type storedJobRun struct {
@@ -56,23 +108,45 @@ func (s *JobScheduler) loadOrSeedLocked(now time.Time) error {
 	if err := json.Unmarshal(data, &saved); err != nil {
 		return fmt.Errorf("decode saved jobs: %w", err)
 	}
-	if saved.Version != jobsFileVersion {
+	if saved.Version != legacyJobsFileVersion && saved.Version != parameterizedJobsFileVersion && saved.Version != scriptJobsFileVersion && saved.Version != jobsFileVersion {
 		return fmt.Errorf("unsupported saved jobs version %d", saved.Version)
 	}
+	if saved.Version == legacyJobsFileVersion {
+		if err := migrateLegacyJobs(&saved); err != nil {
+			return err
+		}
+	} else if saved.Version == parameterizedJobsFileVersion {
+		if err := migrateParameterizedJobs(&saved); err != nil {
+			return err
+		}
+	}
+	refreshOutdatedStarterScripts(&saved)
 	jobsByID := make(map[string]storedJob, len(saved.Jobs))
+	loaded := make([]storedJob, 0, len(saved.Jobs))
 	for _, job := range saved.Jobs {
-		definition, known := definitionForID(job.ID)
-		if !known {
-			return fmt.Errorf("saved job %q is not supported", job.ID)
+		if job.ID == "" {
+			return errors.New("saved jobs contain a job without an identifier")
+		}
+		job.Name = strings.TrimSpace(job.Name)
+		if job.Name == "" || utf8.RuneCountInString(job.Name) > jobNameLimit {
+			return fmt.Errorf("saved job %q has an invalid name", job.ID)
+		}
+		job.Description = strings.TrimSpace(job.Description)
+		if utf8.RuneCountInString(job.Description) > jobDescriptionLimit {
+			return fmt.Errorf("saved job %q has an invalid description", job.ID)
 		}
 		if _, duplicate := jobsByID[job.ID]; duplicate {
 			return fmt.Errorf("saved job %q is duplicated", job.ID)
 		}
+		if strings.TrimSpace(job.Script) == "" || len(job.Script) > jobScriptByteLimit || strings.IndexByte(job.Script, 0) >= 0 {
+			return fmt.Errorf("saved job %q has invalid Bash source", job.ID)
+		}
+		if err := jobDefinitionConflict(loaded, job.Name, ""); err != nil {
+			return fmt.Errorf("saved job %q conflicts with another job", job.ID)
+		}
 		if err := validateJobSchedule(job.Schedule); err != nil {
 			return fmt.Errorf("saved job %q has an invalid schedule", job.ID)
 		}
-		job.Name = definition.name
-		job.Description = definition.description
 		if job.Runs == nil {
 			job.Runs = []storedJobRun{}
 		}
@@ -96,38 +170,119 @@ func (s *JobScheduler) loadOrSeedLocked(now time.Time) error {
 				job.Runs[i].Output = append(job.Runs[i].Output, "The app closed before the job finished.")
 			}
 		}
-		if len(job.ForwardSpecs) > 128 {
-			return fmt.Errorf("saved job %q has too many port-forward definitions", job.ID)
-		}
-		forwardPorts := make(map[int]bool, len(job.ForwardSpecs))
-		forwardIDs := make(map[string]bool, len(job.ForwardSpecs))
-		for _, spec := range job.ForwardSpecs {
-			if !safeStoredPortForward(spec) || forwardPorts[spec.LocalPort] || forwardIDs[spec.ID] {
-				return fmt.Errorf("saved job %q contains an unsafe port-forward definition", job.ID)
-			}
-			forwardPorts[spec.LocalPort] = true
-			forwardIDs[spec.ID] = true
-		}
 		if job.NextRunAt.IsZero() {
 			job.NextRunAt = nextJobRunAt(job.Schedule, now)
 		} else if !job.NextRunAt.After(now) {
 			job.NextRunAt = advanceJobRunAt(job.Schedule, job.NextRunAt, now)
 		}
 		jobsByID[job.ID] = job
+		loaded = append(loaded, job)
 	}
-	s.state = jobsFile{Version: jobsFileVersion, Jobs: make([]storedJob, 0, len(defaultJobDefinitions))}
-	for _, definition := range defaultJobDefinitions {
-		job, exists := jobsByID[definition.id]
-		if !exists {
-			job = storedJob{
-				ID: definition.id, Name: definition.name, Description: definition.description,
-				Schedule: definition.schedule, NextRunAt: nextJobRunAt(definition.schedule, now),
-				Runs: []storedJobRun{},
-			}
-		}
-		s.state.Jobs = append(s.state.Jobs, job)
-	}
+	s.state = jobsFile{Version: jobsFileVersion, Jobs: loaded}
 	return writeJobsFile(s.path, s.state)
+}
+
+// migrateLegacyJobs upgrades version 1 fixed definitions to editable scripts.
+func migrateLegacyJobs(saved *jobsFile) error {
+	starters := make(map[string]starterJobDefinition)
+	for _, starter := range embeddedJobScriptManifest().Starters {
+		starters[starter.ID] = starter
+	}
+	for i := range saved.Jobs {
+		job := &saved.Jobs[i]
+		starter, known := starters[job.ID]
+		if !known {
+			return fmt.Errorf("saved job %q is not supported", job.ID)
+		}
+		job.Script = embeddedStarterJobScript(starter.ScriptName)
+		job.Enabled = true
+		job.Name = starter.Name
+		job.Description = starter.Description
+	}
+	saved.Version = jobsFileVersion
+	return nil
+}
+
+// migrateParameterizedJobs replaces version 2 kind-based definitions with
+// their corresponding editable starter source while preserving scheduling
+// metadata, run history, and user labels.
+func migrateParameterizedJobs(saved *jobsFile) error {
+	manifest := embeddedJobScriptManifest()
+	for i := range saved.Jobs {
+		job := &saved.Jobs[i]
+		legacyKind, exists := storedJobStringMetadata(job, manifest.LegacyKindField)
+		definition, known := manifest.LegacyKinds[legacyKind]
+		if !exists || !known {
+			return fmt.Errorf("saved job %q has an unsupported type", job.ID)
+		}
+		script := embeddedStarterJobScript(definition.ScriptName)
+		for _, replacement := range definition.Replacements {
+			value, exists := storedJobStringMetadata(job, replacement.Field)
+			value = strings.TrimSpace(value)
+			if !exists || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) < replacement.MinLength || (replacement.MaxLength > 0 && utf8.RuneCountInString(value) > replacement.MaxLength) {
+				return fmt.Errorf("saved job %q has an invalid legacy field", job.ID)
+			}
+			if replacement.Token == "" || strings.Count(script, replacement.Token) != 1 {
+				return fmt.Errorf("saved job %q has an invalid script migration template", job.ID)
+			}
+			script = strings.Replace(script, replacement.Token, shellQuote(value), 1)
+			delete(job.Extra, replacement.Field)
+		}
+		job.Script = script
+		delete(job.Extra, manifest.LegacyKindField)
+	}
+	saved.Version = jobsFileVersion
+	return nil
+}
+
+// refreshOutdatedStarterScripts updates only exact historical starter-source
+// copies that use retired job environment contracts or helpers. User-edited
+// scripts do not match these fingerprints and remain untouched.
+func refreshOutdatedStarterScripts(saved *jobsFile) {
+	manifest := embeddedJobScriptManifest()
+	starters := make(map[string]starterJobDefinition, len(manifest.Starters))
+	for _, starter := range manifest.Starters {
+		starters[starter.ID] = starter
+	}
+	for i := range saved.Jobs {
+		starter, exists := starters[saved.Jobs[i].ID]
+		if exists {
+			refreshOutdatedStarterScript(&saved.Jobs[i], starter)
+		}
+	}
+}
+
+func refreshOutdatedStarterScript(job *storedJob, starter starterJobDefinition) bool {
+	if len(starter.PreviousScriptSHA256) == 0 {
+		return false
+	}
+	scriptHash := fmt.Sprintf("%x", sha256.Sum256([]byte(job.Script)))
+	for _, previousHash := range starter.PreviousScriptSHA256 {
+		if scriptHash == previousHash {
+			job.Script = embeddedStarterJobScript(starter.ScriptName)
+			return true
+		}
+	}
+	return false
+}
+
+func storedJobStringMetadata(job *storedJob, field string) (string, bool) {
+	if job.Extra == nil || field == "" {
+		return "", false
+	}
+	raw, exists := job.Extra[field]
+	if !exists {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
 func validJobRunStatus(status string) bool {
@@ -135,11 +290,13 @@ func validJobRunStatus(status string) bool {
 }
 
 func seededJobsFile(now time.Time) jobsFile {
-	state := jobsFile{Version: jobsFileVersion, Jobs: make([]storedJob, 0, len(defaultJobDefinitions))}
-	for _, definition := range defaultJobDefinitions {
+	definitions := embeddedJobScriptManifest().Starters
+	state := jobsFile{Version: jobsFileVersion, Jobs: make([]storedJob, 0, len(definitions))}
+	for _, definition := range definitions {
 		state.Jobs = append(state.Jobs, storedJob{
-			ID: definition.id, Name: definition.name, Description: definition.description,
-			Schedule: definition.schedule, NextRunAt: nextJobRunAt(definition.schedule, now),
+			ID: definition.ID, Name: definition.Name, Description: definition.Description,
+			Script: embeddedStarterJobScript(definition.ScriptName), Enabled: true,
+			Schedule: definition.Schedule, NextRunAt: nextJobRunAt(definition.Schedule, now),
 			Runs: []storedJobRun{},
 		})
 	}

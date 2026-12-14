@@ -103,14 +103,25 @@ export interface JobRun {
   finishedAt?: string;
   status: JobRunStatus;
   summary: string;
+  exitCode?: number;
 }
 
 export type JobRunStatus = 'running' | 'healthy' | 'unhealthy' | 'failed';
+
+export interface JobDefinitionInput {
+  name: string;
+  description: string;
+  script: string;
+  enabled: boolean;
+  schedule: JobSchedule;
+}
 
 export interface Job {
   id: string;
   name: string;
   description: string;
+  script: string;
+  enabled: boolean;
   schedule: JobSchedule;
   nextRunAt: string;
   lastRun?: JobRun;

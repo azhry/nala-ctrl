@@ -1,0 +1,91 @@
+{
+  "starters": [
+    {
+      "id": "minikube-port-forwards",
+      "name": "Minikube port forwards",
+      "description": "Check and safely recover discovered kubectl port-forwards.",
+      "scriptName": "minikube-port-forwards.sh",
+      "previousScriptSHA256": [
+        "30352f33c76d052096d8c1221071d88ea7d4c1b3ba26f0c2e259fa0ef1f4040f",
+        "78eae912051ef4991ff20612ed088a3074c455e8060e345f2a20db8f2015df16",
+        "6fca8d289c3a48bae1802978d937c7406be8da955820f81d7630b1ab2c8400f9"
+      ],
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 0 }
+    },
+    {
+      "id": "health-nala-labs",
+      "name": "Nala Labs health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-labs.sh",
+      "previousScriptSHA256": [
+        "7282fb0c7133d5b8aa5f0dc027ce8dfd034230b7188b85e99e4c09ff25b15288",
+        "6c08c999c8b683137d7bf2dfae5b607958c97fa6418a11a7e6ecc986e6416e7a"
+      ],
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 10 }
+    },
+    {
+      "id": "health-nala-svc",
+      "name": "Nala SVC health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-svc.sh",
+      "previousScriptSHA256": [
+        "caecf4a401fc5ec35715f12dcee125c57dd00385cb74979e3a5f9cdd40db6e39",
+        "65d5764e550052c8a296eecf5b5ceec4da517d4008a484b9dde41aaad7bbbbb9"
+      ],
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 20 }
+    },
+    {
+      "id": "health-nala-trace",
+      "name": "Nala Trace health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-trace.sh",
+      "previousScriptSHA256": [
+        "b53902979dbe1f7db1f83bd8660968f1727ef61af4f3f86d59a914a858e21c62",
+        "22a459167a4f1b8d7993421085a9785be5386a2fa16799261d965ebb229b8d5a"
+      ],
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 30 }
+    },
+    {
+      "id": "health-nala-grow",
+      "name": "Nala Grow health",
+      "description": "Check the loaded backend service at /healthz.",
+      "scriptName": "health-nala-grow.sh",
+      "previousScriptSHA256": [
+        "21c8e254700193ae8f5e655c7160b42dea70b2924729898d4ee0a5332bb551cc",
+        "f415e6bd3ad5e8e4276a16eb1b375bff0cb38f51b4089fb2ceb55d4a8347f82a"
+      ],
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 40 }
+    },
+    {
+      "id": "openchamber-free-usage",
+      "name": "OpenChamber free usage reset",
+      "description": "Create a scheduled session in the dedicated Nala Ctrl Usage Monitor project using the project-scoped build agent and the default variant of OpenCode Zen's DeepSeek V4.1 Flash Free model. After an explicit free-limit response, watch active sessions using the same model while waiting 30 seconds before retrying, then allow up to three minutes for them to finish. A completed response in another session confirms availability; a successful probe can consume one free request.",
+      "scriptName": "openchamber-free-usage.sh",
+      "previousScriptSHA256": [
+        "0e1d1073fa90bba98b9fc378129024f78bd28b426ce1a2e38ad53e6d7f8f9188",
+        "222b2543c00873d06151af835c9b52655601cb82badbb5fc0f28030f986224b0"
+      ],
+      "schedule": { "intervalMinutes": 60, "offsetMinutes": 50 }
+    }
+  ],
+  "legacyKindField": "kind",
+  "legacyKinds": {
+    "minikube-port-forwards": {
+      "scriptName": "minikube-port-forwards.sh"
+    },
+    "project-health": {
+      "scriptName": "health-nala-labs.sh",
+      "replacements": [
+        {
+          "token": "'nala-labs'",
+          "field": "projectName",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      ]
+    },
+    "openchamber-free-usage": {
+      "scriptName": "openchamber-free-usage.sh"
+    }
+  }
+}

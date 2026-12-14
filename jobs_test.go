@@ -2,17 +2,14 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -66,7 +63,7 @@ func TestJobSchedulerSeedsSixStaggeredJobs(t *testing.T) {
 			t.Errorf("job %q interval = %d, want 60", job.ID, job.Schedule.IntervalMinutes)
 		}
 	}
-	if !reflect.DeepEqual(ids, []string{"minikube-port-forwards", "health-nala-labs", "health-nala-svc", "health-nala-trace", "health-nala-grow", openChamberFreeUsageJobID}) {
+	if !reflect.DeepEqual(ids, []string{"minikube-port-forwards", "health-nala-labs", "health-nala-svc", "health-nala-trace", "health-nala-grow", "openchamber-free-usage"}) {
 		t.Fatalf("seeded job IDs = %v", ids)
 	}
 	if !reflect.DeepEqual(offsets, []int{0, 10, 20, 30, 40, 50}) {
@@ -148,8 +145,61 @@ func TestManualJobRunIsPersistedWithoutAdvancingSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(output, []string{"GET /healthz returned HTTP 204."}) {
+	if !reflect.DeepEqual(output, []string{"GET /healthz returned HTTP 204 for nala-labs."}) {
 		t.Fatalf("manual run output = %v", output)
+	}
+}
+
+func TestManualJobRunExecutesSavedEditedBashSource(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("Bash is unavailable on PATH")
+	}
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	now := time.Now()
+	scheduler := seedTestScheduler(t, path, now)
+	scheduler.mu.Lock()
+	for i := range scheduler.state.Jobs {
+		scheduler.state.Jobs[i].Enabled = false
+		scheduler.state.Jobs[i].NextRunAt = now.Add(24 * time.Hour)
+	}
+	if err := writeJobsFile(path, scheduler.state); err != nil {
+		scheduler.mu.Unlock()
+		t.Fatal(err)
+	}
+	scheduler.mu.Unlock()
+
+	schedule := JobSchedule{IntervalMinutes: 30, OffsetMinutes: 0}
+	created, err := scheduler.CreateJob(JobDefinitionInput{
+		Name: "Editable Bash", Script: "printf 'original source\\n'", Enabled: false, Schedule: schedule,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer scheduler.Stop()
+
+	updated, err := scheduler.UpdateJob(created.ID, JobDefinitionInput{
+		Name: created.Name, Description: created.Description,
+		Script: "printf 'AZH-570 edited script executed\\n'", Enabled: false, Schedule: created.Schedule,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := scheduler.RunJobNow(updated.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != jobStatusHealthy || run.ExitCode == nil || *run.ExitCode != 0 {
+		t.Fatalf("edited source run = %#v, want healthy exit 0", run)
+	}
+	output, err := scheduler.GetJobRunLog(updated.ID, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(output, []string{"AZH-570 edited script executed"}) {
+		t.Fatalf("edited source output = %v", output)
 	}
 }
 
@@ -286,29 +336,7 @@ func TestManualJobRequestsShareOneWorkerAndRejectDuplicates(t *testing.T) {
 	}
 }
 
-func TestParseKubectlPortForwardRequiresOneLoopbackMapping(t *testing.T) {
-	workingDir := t.TempDir()
-	executable := filepath.Join(workingDir, "kubectl")
-	spec, err := parseKubectlPortForward(executable, []string{"--context", "minikube", "port-forward", "svc/api", "8100:80", "--address=127.0.0.1,::1"}, workingDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if spec.LocalPort != 8100 || spec.RemotePort != 80 || !reflect.DeepEqual(spec.Addresses, []string{"127.0.0.1", "::1"}) {
-		t.Fatalf("parsed port-forward = %#v", spec)
-	}
-
-	for _, args := range [][]string{
-		{"port-forward", "svc/api", "8100:80", "--address=0.0.0.0"},
-		{"port-forward", "svc/api", "8100:80", "--token", "secret"},
-		{"port-forward", "svc/api", "8100:80", "8101:81"},
-	} {
-		if _, err := parseKubectlPortForward(executable, args, workingDir); err == nil {
-			t.Errorf("parseKubectlPortForward(%v) succeeded, want safety rejection", args)
-		}
-	}
-}
-
-func TestProjectHealthCheckUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
+func TestProjectHealthScriptUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		statusCode int
@@ -318,6 +346,9 @@ func TestProjectHealthCheckUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
 		{name: "failure", statusCode: http.StatusServiceUnavailable, wantStatus: jobStatusUnhealthy},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if _, err := exec.LookPath("bash"); err != nil {
+				t.Skip("Bash is unavailable on PATH")
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 				if request.URL.Path != "/healthz" {
 					t.Errorf("health path = %q, want /healthz", request.URL.Path)
@@ -340,12 +371,13 @@ func TestProjectHealthCheckUsesLoadedBackendPortAndOnlyStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 			scheduler := newJobScheduler(manager, filepath.Join(t.TempDir(), "jobs.json"), nil)
-			status, _, output := scheduler.runProjectHealthCheck(context.Background(), "nala-labs")
-			if status != test.wantStatus {
-				t.Fatalf("health status = %q, want %q", status, test.wantStatus)
+			environment := scheduler.jobScriptEnvironment("health-nala-labs", "Nala Labs health")
+			result := runJobScript(context.Background(), embeddedStarterJobScript("health-nala-labs.sh"), environment, nil)
+			if result.status != test.wantStatus {
+				t.Fatalf("health status = %q, want %q; summary=%q output=%v", result.status, test.wantStatus, result.summary, result.output)
 			}
-			if strings.Contains(strings.Join(output, "\n"), "private response body") {
-				t.Fatalf("health check exposed the response body: %v", output)
+			if strings.Contains(strings.Join(result.output, "\n"), "private response body") {
+				t.Fatalf("health check exposed the response body: %v", result.output)
 			}
 		})
 	}
@@ -367,172 +399,4 @@ func TestBoundJobOutputLimitsLinesAndBytes(t *testing.T) {
 	if bytes > jobOutputByteLimit {
 		t.Fatalf("bounded output has %d bytes, limit is %d", bytes, jobOutputByteLimit)
 	}
-}
-
-func TestMongoDBPortForwardHealthRequiresWireProtocolResponse(t *testing.T) {
-	t.Run("tcp listener without MongoDB response is unhealthy", func(t *testing.T) {
-		listener := testLoopbackListener(t)
-		accepted := make(chan struct{})
-		go func() {
-			connection, err := listener.Accept()
-			if err != nil {
-				close(accepted)
-				return
-			}
-			_ = connection.Close()
-			close(accepted)
-		}()
-		spec := testForwardSpec(listener.Addr(), 27017)
-		if portForwardHealthy(spec) {
-			t.Fatal("a TCP listener without a MongoDB hello response was reported healthy")
-		}
-		<-accepted
-	})
-
-	t.Run("MongoDB hello response is healthy", func(t *testing.T) {
-		listener := testLoopbackListener(t)
-		reply := testBSONDocument(
-			testBSONDouble("ok", 1),
-			testBSONBool("isWritablePrimary", true),
-			testBSONInt32("maxWireVersion", 21),
-			testBSONString("msg", "isdbgrid"),
-		)
-		go testServeMongoReply(listener, reply)
-		spec := testForwardSpec(listener.Addr(), 27017)
-		if !portForwardHealthy(spec) {
-			t.Fatal("a valid MongoDB hello response was reported unhealthy")
-		}
-	})
-
-	t.Run("MongoDB error response is unhealthy", func(t *testing.T) {
-		listener := testLoopbackListener(t)
-		reply := testBSONDocument(
-			testBSONDouble("ok", 0),
-			testBSONString("errmsg", "not authorized"),
-		)
-		go testServeMongoReply(listener, reply)
-		spec := testForwardSpec(listener.Addr(), 27017)
-		if portForwardHealthy(spec) {
-			t.Fatal("a MongoDB error response was reported healthy")
-		}
-	})
-
-	t.Run("non-MongoDB mapping keeps TCP reachability", func(t *testing.T) {
-		listener := testLoopbackListener(t)
-		held := make(chan struct{})
-		go func() {
-			connection, err := listener.Accept()
-			if err != nil {
-				close(held)
-				return
-			}
-			close(held)
-			<-held
-			_ = connection.Close()
-		}()
-		spec := testForwardSpec(listener.Addr(), 80)
-		if !portForwardHealthy(spec) {
-			t.Fatal("a reachable non-MongoDB forward was reported unhealthy")
-		}
-		<-held
-	})
-}
-
-func testLoopbackListener(t *testing.T) net.Listener {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	return listener
-}
-
-func testForwardSpec(address net.Addr, remotePort int) portForwardSpec {
-	port, err := strconv.Atoi(strings.TrimSpace(address.String()[strings.LastIndex(address.String(), ":")+1:]))
-	if err != nil {
-		panic(err)
-	}
-	return portForwardSpec{LocalPort: port, RemotePort: remotePort, Addresses: []string{"127.0.0.1"}}
-}
-
-// testServeMongoReply reads one OP_MSG request and answers it with a body
-// document wrapped in a single OP_MSG reply.
-func testServeMongoReply(listener net.Listener, document []byte) {
-	connection, err := listener.Accept()
-	if err != nil {
-		return
-	}
-	defer connection.Close()
-	header := make([]byte, 16)
-	if _, err := io.ReadFull(connection, header); err != nil {
-		return
-	}
-	size := int(binary.LittleEndian.Uint32(header[0:4]))
-	if size < 16 || size > 4096 {
-		return
-	}
-	if _, err := io.ReadFull(connection, make([]byte, size-16)); err != nil {
-		return
-	}
-	reply := make([]byte, 21+len(document))
-	binary.LittleEndian.PutUint32(reply[0:4], uint32(len(reply)))
-	binary.LittleEndian.PutUint32(reply[4:8], 2)
-	binary.LittleEndian.PutUint32(reply[8:12], binary.LittleEndian.Uint32(header[4:8]))
-	binary.LittleEndian.PutUint32(reply[12:16], 2013)
-	reply[20] = 0
-	copy(reply[21:], document)
-	_, _ = connection.Write(reply)
-}
-
-type testBSONElement struct {
-	kind  byte
-	name  string
-	value []byte
-}
-
-func testBSONDocument(elements ...testBSONElement) []byte {
-	size := 5
-	for _, element := range elements {
-		size += 1 + len(element.name) + 1 + len(element.value)
-	}
-	document := make([]byte, size)
-	binary.LittleEndian.PutUint32(document[0:4], uint32(size))
-	offset := 4
-	for _, element := range elements {
-		document[offset] = element.kind
-		offset++
-		offset += copy(document[offset:], element.name)
-		document[offset] = 0
-		offset++
-		offset += copy(document[offset:], element.value)
-	}
-	document[size-1] = 0
-	return document
-}
-
-func testBSONDouble(name string, value float64) testBSONElement {
-	raw := make([]byte, 8)
-	binary.LittleEndian.PutUint64(raw, math.Float64bits(value))
-	return testBSONElement{kind: 0x01, name: name, value: raw}
-}
-
-func testBSONString(name, value string) testBSONElement {
-	raw := make([]byte, 4+len(value)+1)
-	binary.LittleEndian.PutUint32(raw[0:4], uint32(len(value)+1))
-	copy(raw[4:], value)
-	return testBSONElement{kind: 0x02, name: name, value: raw}
-}
-
-func testBSONBool(name string, value bool) testBSONElement {
-	if value {
-		return testBSONElement{kind: 0x08, name: name, value: []byte{1}}
-	}
-	return testBSONElement{kind: 0x08, name: name, value: []byte{0}}
-}
-
-func testBSONInt32(name string, value int32) testBSONElement {
-	raw := make([]byte, 4)
-	binary.LittleEndian.PutUint32(raw, uint32(value))
-	return testBSONElement{kind: 0x10, name: name, value: raw}
 }
