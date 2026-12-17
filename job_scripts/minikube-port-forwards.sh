@@ -121,6 +121,7 @@ while($null -ne ($line=[Console]::In.ReadLine())){
   }
   'owners'{$response=ConvertTo-Json -InputObject @(GetOwners $r.port) -Compress -Depth 4}
   'probe'{$ok=$false;foreach($a in @($r.addresses)){try{if([NalaJobNative]::Probe([int]$r.localPort,[string]$a,([int]$r.remotePort -eq 27017))){$ok=$true;break}}catch{}};if($ok){$response='{"healthy":true}'}else{$response='{"healthy":false}'} }
+   'excluded-port'{$known=$true;$excluded=$false;foreach($family in @('ipv4','ipv6')){try{$ranges=@(& "$env:SystemRoot\System32\netsh.exe" int $family show excludedportrange protocol=tcp 2>$null);if($LASTEXITCODE -ne 0){$known=$false;continue};foreach($range in $ranges){if([string]$range -match '^\s*(\d+)\s+(\d+)(?:\s+\*)?\s*$' -and [int]$r.port -ge [int]$Matches[1] -and [int]$r.port -le [int]$Matches[2]){$excluded=$true}}}catch{$known=$false}};$response=ConvertTo-Json -InputObject ([pscustomobject]@{known=$known;excluded=$excluded}) -Compress}
   'stop'{
    $owners=@(GetOwners $r.localPort);foreach($o in $owners){$ip=$null;if($o.pid -ne [int]$r.pid -or -not [Net.IPAddress]::TryParse($o.address,[ref]$ip) -or -not [Net.IPAddress]::IsLoopback($ip)){throw 'unsafe port owner'}}
    $p=Get-CimInstance Win32_Process -Filter "ProcessId=$($r.pid)";if($null -eq $p){throw 'process is missing'}
@@ -143,6 +144,12 @@ ps_request(){
   IFS= read -r response <&"$ps_helper_out_fd"||return 2
   response=${response//$'\r'/}
   printf '%s' "$response"
+}
+port_is_excluded(){
+  local result
+  (( windows_mode ))||return 1
+  result=$(ps_request "$(jq -cn --argjson port "$1" '{action:"excluded-port",port:$port}')")||return 1
+  [[ "$(jq -r 'select(type=="object" and .known==true and .excluded==true) | .excluded'<<<"$result" 2>/dev/null)" == true ]]
 }
 ps_start(){
   local encoded ready
@@ -253,11 +260,33 @@ parse_addresses(){
   ((${#parsed_addresses[@]}>0))
 }
 valid_resource(){ local v=$1 slash;slash=$(printf '%s' "$1"|tr -cd '/');[[ -n "$v"&&"$v" != -*&&"$v" != *..*&&"$v" =~ ^[a-zA-Z0-9._/-]+$&&"$slash" != */*/* ]]; }
+duration_seconds(){
+  local value=$1 seconds
+  [[ "$value" == 0 ]]&&{ printf '0';return 0; }
+  seconds=$(jq -nr --arg value "$value" '
+    def unit_seconds($unit):
+      if $unit == "ns" then 0.000000001
+      elif $unit == "us" or $unit == "µs" or $unit == "μs" then 0.000001
+      elif $unit == "ms" then 0.001
+      elif $unit == "s" then 1
+      elif $unit == "m" then 60
+      elif $unit == "h" then 3600
+      else error("invalid duration unit") end;
+    ([$value | match("([0-9]+([.][0-9]+)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h)"; "g") |
+      {length: .length, seconds: ((.captures[0].string | tonumber) * unit_seconds(.captures[2].string))}]) as $parts
+    | if ($parts | length) == 0 or ([$parts[].length] | add) != ($value | length)
+      then error("invalid duration")
+      else (($parts | map(.seconds) | add) | ceil)
+      end
+  ' 2>/dev/null) || return 1
+  [[ "$seconds" =~ ^[0-9]+$ ]]||return 1
+  printf '%s' "$seconds"
+}
 
 parse_args(){
   local -n args_ref=$1
   local i arg name value cmd=-1 res='' map='' addr='127.0.0.1,::1'
-  parsed_lp='';parsed_rp='';parsed_addr_json='';parsed_kubeconfig='';parsed_context='';parsed_namespace='';parsed_resource=''
+  parsed_lp='';parsed_rp='';parsed_addr_json='';parsed_kubeconfig='';parsed_context='';parsed_namespace='';parsed_resource='';parsed_pod_running_timeout='1m0s';parsed_pod_running_timeout_seconds=60
   for ((i=0;i<${#args_ref[@]};i++));do if [[ "${args_ref[$i]}" == port-forward ]];then ((cmd<0))||return 1;cmd=$i;fi;done
   ((cmd>=0))||return 1
   for ((i=0;i<${#args_ref[@]};i++));do
@@ -269,7 +298,8 @@ parse_args(){
        --kubeconfig)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_kubeconfig=$value;;
        --namespace|-n)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_namespace=$value;;
        --context)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_context=$value;;
-       --pod-running-timeout|--request-timeout)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;;
+       --pod-running-timeout)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;parsed_pod_running_timeout=$value;;
+       --request-timeout)if [[ "$arg" != *=* ]];then ((i+1<${#args_ref[@]}))||return 1;i=$((i+1));value=${args_ref[$i]};fi;[[ -n "$value"&&"$value" != *[$'\t\r\n']* ]]||return 1;;
        *)return 1;;
       esac
       continue
@@ -283,6 +313,8 @@ parse_args(){
   elif [[ "$map" =~ ^[0-9]{1,5}$ ]];then parsed_lp=$map;parsed_rp=$map
   else return 1;fi
   ((parsed_lp>=1&&parsed_lp<=65535&&parsed_rp>=1&&parsed_rp<=65535))||return 1
+  parsed_pod_running_timeout_seconds=$(duration_seconds "$parsed_pod_running_timeout")||return 1
+  ((parsed_pod_running_timeout_seconds<=540))||return 1
   parse_addresses "$addr"||return 1
   parsed_addr_json=$(printf '%s\n' "${parsed_addresses[@]}"|jq -R .|jq -cs .)
 }
@@ -412,19 +444,29 @@ valid_spec(){
 path_to_bash(){ if (( windows_mode ));then cygpath -u "$1";else printf '%s' "$1";fi; }
 resolve_missing_kubeconfig(){
   local s=$1 exe cwd kubeconfig_path contexts_output profile_output profile context result target expected candidate='' matches=0 reachable=0 query_errors=0 old_id recovered_from rebuilt_json new_spec i arg status
-  local -a a profile_names configured_contexts contexts rebuilt namespace_arg=()
+  local -a a profile_names configured_contexts contexts rebuilt namespace_arg=() validation_context=()
   mapfile -t a < <(jq -r '.args[]'<<<"$s");parse_args a||return 1
   recovered_from=$(jq -r '.recoveredFrom // empty'<<<"$s")
   [[ -n "$parsed_kubeconfig"||-n "$recovered_from" ]]||{ printf '%s' "$s";return 0; }
+  target=$parsed_resource;expected=${target##*/}
   exe=$(path_to_bash "$(jq -r '.executable'<<<"$s")")||return 1
   cwd=$(path_to_bash "$(jq -r '.workingDir'<<<"$s")")||return 1
   if [[ -n "$parsed_kubeconfig" ]];then
     kubeconfig_path=$(path_to_bash "$parsed_kubeconfig")||return 1
     [[ "$kubeconfig_path" == /* ]]||kubeconfig_path="$cwd/$kubeconfig_path"
-    [[ -f "$kubeconfig_path"&&-z "$recovered_from" ]]&&{ printf '%s' "$s";return 0; }
+    if [[ -n "$parsed_namespace" ]];then namespace_arg=(--namespace "$parsed_namespace");fi
+    if [[ -n "$parsed_context" ]];then validation_context=(--context "$parsed_context");fi
+    if [[ -f "$kubeconfig_path"&&-z "$recovered_from" ]];then
+      if result=$(cd "$cwd"&&MSYS2_ARG_CONV_EXCL='*' "$exe" --kubeconfig "$parsed_kubeconfig" "${validation_context[@]}" get "$target" "${namespace_arg[@]}" -o name --request-timeout=5s 2>&1);then
+        result=${result%$'\r'}
+        if [[ -n "$result"&&"$result" != *$'\n'*&&"${result##*/}" == "$expected" ]];then printf '%s' "$s";return 0;fi
+        return 1
+      elif [[ "$result" != *"(NotFound)"*&&"$result" != *"Unable to connect to the server"*&&"$result" != *"The connection to the server"*&&"$result" != *"no such host"*&&"$result" != *"dial tcp"*&&"$result" != *"i/o timeout"*&&"$result" != *"context deadline exceeded"*&&"$result" != *"request timed out"* ]];then
+        return 1
+      fi
+    fi
   fi
   [[ -x "$exe"&&-d "$cwd" ]]||return 1
-  target=$parsed_resource;expected=${target##*/}
   profile_output=$(minikube profile list -o json 2>/dev/null)||return 1
   jq -e 'type=="object" and (.valid|type=="array")' >/dev/null 2>&1<<<"$profile_output"||return 1
   mapfile -t profile_names < <(jq -r '.valid[]?|.Name // empty'<<<"$profile_output")
@@ -523,6 +565,7 @@ while IFS= read -r spec;do
   if ((mc==1&&oc==1));then [[ "$(jq -r '.[0].pid'<<<"$os")" == "$(jq -r '.pid'<<<"$current")" ]]|| { printf 'Local port %s belongs to another process and was left untouched.\n' "$port";exit 2; }
   elif ((oc>0));then printf 'Local port %s belongs to another process and was left untouched.\n' "$port";exit 2;fi
   if ((mc==1&&oc==1))&&[[ -z "$recovered_from" ]]&&probe "$spec";then printf 'Loopback port %s to remote port %s is healthy.\n' "$port" "$remote";healthy_count=$((healthy_count+1));continue;fi
+  if port_is_excluded "$port";then printf 'Local port %s is excluded by Windows and was left untouched.\n' "$port";skipped_count=$((skipped_count+1));continue;fi
   if launch_spec=$(resolve_missing_kubeconfig "$spec");then
     :
   else
@@ -540,13 +583,16 @@ while IFS= read -r spec;do
   free=0;for _ in {1..50};do os=$(owners "$port")|| { printf 'Local port %s could not be rechecked.\n' "$port";exit 2; };if [[ "$(jq '[.[].pid]|unique|length'<<<"$os")" == 0 ]];then free=1;break;fi;sleep .1;done
   ((free))|| { printf 'Local port %s is still occupied; no process was started.\n' "$port";exit 2; }
   exe=$(path_to_bash "$(jq -r '.executable'<<<"$launch_spec")");cwd=$(path_to_bash "$(jq -r '.workingDir'<<<"$launch_spec")");mapfile -t args < <(jq -r '.args[]'<<<"$launch_spec")
+  parse_args args|| { printf 'Saved kubectl command contains an unsupported pod-running timeout.\n';exit 2; }
+  pod_running_timeout_seconds=$parsed_pod_running_timeout_seconds
   [[ -x "$exe"&&-d "$cwd"&&${#args[@]} -gt 0 ]]|| { printf 'Saved kubectl command or working directory is unavailable.\n';exit 2; }
   original_dir=$PWD
   cd "$cwd"|| { printf 'Saved kubectl working directory is unavailable.\n';exit 2; }
   MSYS2_ARG_CONV_EXCL='*' "$exe" "${args[@]}" >/dev/null 2>&1 &
   cd "$original_dir"|| { printf 'The job working directory could not be restored.\n';exit 2; }
   started='';ready=0
-  for _ in {1..30};do
+  ready_deadline=$((SECONDS+pod_running_timeout_seconds+5))
+  while ((SECONDS<ready_deadline));do
     data=$(scan_port "$port")||break;discover "$data"||break
     found=$(jq -c --arg id "$launch_id" '[.[]|select(.id==$id)]'<<<"$live");fc=$(jq 'length'<<<"$found")
     if ((fc==1));then
@@ -556,11 +602,11 @@ while IFS= read -r spec;do
     elif ((fc>1));then break;fi
     sleep .25
   done
-  if ((ready==0));then [[ -z "$started" ]]||stop_exact "$started" "$launch_spec" >/dev/null 2>&1||true;printf 'The restarted forward on local port %s did not become healthy.\n' "$port";exit 2;fi
+  if ((ready==0));then [[ -z "$started" ]]||stop_exact "$started" "$launch_spec" >/dev/null 2>&1||true;printf 'The restarted forward on local port %s did not become healthy within its pod-running timeout and recovery grace period.\n' "$port";exit 2;fi
   specs=$(jq -cn --argjson all "$specs" --arg id "$id" --argjson s "$launch_spec" '[ $all[] | select(.id!=$id and .localPort!=$s.localPort) ] + [$s] | unique_by(.id) | sort_by(.localPort)')|| { stop_exact "$started" "$launch_spec" >/dev/null 2>&1||true;printf 'The recovered port-forward state could not be saved.\n';exit 2; }
   save_state "$specs"|| { stop_exact "$started" "$launch_spec" >/dev/null 2>&1||true;printf 'The recovered port-forward state could not be saved.\n';exit 2; }
   printf 'Restarted the port-forward on local port %s using its saved mapping.\n' "$port"
   restarted_count=$((restarted_count+1))
 done<<<"$(jq -c '.[]'<<<"$specs")"
-printf 'Minikube port-forward check complete: %s healthy, %s restarted, %s unavailable targets skipped.\n' "$healthy_count" "$restarted_count" "$skipped_count"
+printf 'Minikube port-forward check complete: %s healthy, %s restarted, %s unavailable mappings skipped.\n' "$healthy_count" "$restarted_count" "$skipped_count"
 exit 0

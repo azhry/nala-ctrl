@@ -236,26 +236,32 @@ func TestKnownLegacyJobScriptHashesRemainRegistered(t *testing.T) {
 		starters[starter.ID] = starter
 	}
 
-	legacyHashes := map[string]string{
-		"minikube-port-forwards": "6fca8d289c3a48bae1802978d937c7406be8da955820f81d7630b1ab2c8400f9",
-		"openchamber-free-usage": "222b2543c00873d06151af835c9b52655601cb82badbb5fc0f28030f986224b0",
+	legacyHashes := map[string][]string{
+		"minikube-port-forwards": {
+			"6fca8d289c3a48bae1802978d937c7406be8da955820f81d7630b1ab2c8400f9",
+			"5f5967c09b7298d11283493400413332629e323ca1832f8f4a787ee6fc47e1b4",
+			"d1e8ac1dba42d084922ed251004906a30b06f473964990fa81ba60ca1c2aea4b",
+		},
+		"openchamber-free-usage": {"222b2543c00873d06151af835c9b52655601cb82badbb5fc0f28030f986224b0"},
 	}
-	for id, legacyHash := range legacyHashes {
+	for id, hashes := range legacyHashes {
 		starter, exists := starters[id]
 		if !exists {
 			t.Errorf("starter %q is missing from the job manifest", id)
 			continue
 		}
 
-		registered := false
-		for _, previousHash := range starter.PreviousScriptSHA256 {
-			if previousHash == legacyHash {
-				registered = true
-				break
+		for _, legacyHash := range hashes {
+			registered := false
+			for _, previousHash := range starter.PreviousScriptSHA256 {
+				if previousHash == legacyHash {
+					registered = true
+					break
+				}
 			}
-		}
-		if !registered {
-			t.Errorf("starter %q does not register observed legacy script hash %s", id, legacyHash)
+			if !registered {
+				t.Errorf("starter %q does not register observed legacy script hash %s", id, legacyHash)
+			}
 		}
 	}
 }
