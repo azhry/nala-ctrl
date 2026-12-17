@@ -238,6 +238,10 @@ func TestKnownLegacyJobScriptHashesRemainRegistered(t *testing.T) {
 
 	legacyHashes := map[string][]string{
 		"minikube-port-forwards": {
+			"bc64fb23e435bec4a6c7cdf19343eb73dee42c7576a70cc202ab5e94207f0759",
+			"ca27812579f7fd8159c92517174fe9ed534b468ce7df86094ec2ad7d7bd0572b",
+			"efc2839e28fc1cbcbcceca3b50b8768edb64b22983a695b29cbfe322cdc1133e",
+			"775678e1681d6e54f845a70d5fea75e2fbc4840bde3a31a794c709b5aff884fa",
 			"6fca8d289c3a48bae1802978d937c7406be8da955820f81d7630b1ab2c8400f9",
 			"5f5967c09b7298d11283493400413332629e323ca1832f8f4a787ee6fc47e1b4",
 			"d1e8ac1dba42d084922ed251004906a30b06f473964990fa81ba60ca1c2aea4b",
@@ -263,6 +267,53 @@ func TestKnownLegacyJobScriptHashesRemainRegistered(t *testing.T) {
 				t.Errorf("starter %q does not register observed legacy script hash %s", id, legacyHash)
 			}
 		}
+	}
+}
+
+func TestMinikubePortForwardJobSkipsExternalPortConflicts(t *testing.T) {
+	script := embeddedStarterJobScript("minikube-port-forwards.sh")
+	if !strings.Contains(script, `[ $l[] | . as $process | select(all($s[]; .localPort != $process.localPort)) ]`) {
+		t.Fatal("live port-forwards sharing a saved local port must not be added as a second saved mapping")
+	}
+	if !strings.Contains(script, `different process owns the port; left untouched`) || !strings.Contains(script, `unavailable_count=$((unavailable_count+1));continue`) {
+		t.Fatal("an externally occupied local port must be skipped without stopping other mappings")
+	}
+	if strings.Contains(script, `conflicting saved mappings; no process was changed.`) {
+		t.Fatal("a per-port mapping conflict must not abort the entire recovery job")
+	}
+}
+
+func TestMinikubePortForwardJobReportsNamedMappingHealth(t *testing.T) {
+	script := embeddedStarterJobScript("minikube-port-forwards.sh")
+	for _, fragment := range []string{
+		"report_mapping(){",
+		"report_replaced_mapping(){",
+		"forward_name=$parsed_resource",
+		"local %s -> remote %s | %s",
+		"NOT HEALTHY (replaced by local %s)",
+		`jq -ne --argjson a "$expected_key" --argjson b "$candidate_key" '($a|del(.localPort))==($b|del(.localPort))'`,
+		`jq -ne --argjson a "$expected_key" --argjson b "$candidate_key" '$a==$b'`,
+		`report_mapping "$forward_name" "$port" "$remote" 'HEALTHY'`,
+		`report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY'`,
+		"spec_cluster_identity(){",
+		"spec_cluster_identity_cache=()",
+		"config current-context",
+		"matching_live_owner(){",
+		"verified matching kubectl forward",
+		"healthy_replacement(){",
+		`if healthy_replacement "$spec" "$port";then`,
+		`for retired in "${retired_lines[@]}";do`,
+		"replacement belongs to a different cluster or target",
+		"replacement owner does not match a unique kubectl forward",
+		`select(.id==$id and .pid==$pid)`,
+		"((unavailable_count==0))",
+	} {
+		if !strings.Contains(script, fragment) {
+			t.Errorf("Minikube port-forward output must include %q", fragment)
+		}
+	}
+	if strings.Contains(script, `[[ -z "$detail" ]]||printf ' (%s)' "$detail"`) {
+		t.Fatal("port-forward output rows should only show the mapping name, ports, and health")
 	}
 }
 
