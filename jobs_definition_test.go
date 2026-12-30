@@ -238,6 +238,8 @@ func TestKnownLegacyJobScriptHashesRemainRegistered(t *testing.T) {
 
 	legacyHashes := map[string][]string{
 		"minikube-port-forwards": {
+			"2889519a44a6640ae21298741936bf59757068a285f0d6959228352d14d9c9a5",
+			"425f71d0cae28b3cb1486e56266c1cc22553fd8cc0762dfa19cab9251c62c1f3",
 			"bc64fb23e435bec4a6c7cdf19343eb73dee42c7576a70cc202ab5e94207f0759",
 			"ca27812579f7fd8159c92517174fe9ed534b468ce7df86094ec2ad7d7bd0572b",
 			"efc2839e28fc1cbcbcceca3b50b8768edb64b22983a695b29cbfe322cdc1133e",
@@ -288,9 +290,13 @@ func TestMinikubePortForwardJobReportsNamedMappingHealth(t *testing.T) {
 	for _, fragment := range []string{
 		"report_mapping(){",
 		"report_replaced_mapping(){",
+		"detail=${5:-}",
+		`if [[ "$status" == 'NOT HEALTHY' && -n "$detail" ]];then printf ' (%s)' "$detail";fi`,
 		"forward_name=$parsed_resource",
 		"local %s -> remote %s | %s",
 		"NOT HEALTHY (replaced by local %s)",
+		"non-loopback owner left untouched",
+		"different process owns the port; left untouched",
 		`jq -ne --argjson a "$expected_key" --argjson b "$candidate_key" '($a|del(.localPort))==($b|del(.localPort))'`,
 		`jq -ne --argjson a "$expected_key" --argjson b "$candidate_key" '$a==$b'`,
 		`report_mapping "$forward_name" "$port" "$remote" 'HEALTHY'`,
@@ -311,9 +317,6 @@ func TestMinikubePortForwardJobReportsNamedMappingHealth(t *testing.T) {
 		if !strings.Contains(script, fragment) {
 			t.Errorf("Minikube port-forward output must include %q", fragment)
 		}
-	}
-	if strings.Contains(script, `[[ -z "$detail" ]]||printf ' (%s)' "$detail"`) {
-		t.Fatal("port-forward output rows should only show the mapping name, ports, and health")
 	}
 }
 

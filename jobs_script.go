@@ -300,6 +300,17 @@ func splitJobOutput(value string) []string {
 }
 
 func firstJobSummary(output []string, exitCode int) string {
+	if exitCode != 0 {
+		for _, line := range output {
+			line = strings.TrimSpace(line)
+			if line != "" && strings.Contains(line, "NOT HEALTHY") {
+				if len(line) > 240 {
+					line = line[:240]
+				}
+				return line
+			}
+		}
+	}
 	for _, line := range output {
 		line = strings.TrimSpace(line)
 		if line != "" {

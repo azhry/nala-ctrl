@@ -6,6 +6,8 @@
       "description": "Check and safely recover discovered kubectl port-forwards.",
       "scriptName": "minikube-port-forwards.sh",
       "previousScriptSHA256": [
+        "2889519a44a6640ae21298741936bf59757068a285f0d6959228352d14d9c9a5",
+        "425f71d0cae28b3cb1486e56266c1cc22553fd8cc0762dfa19cab9251c62c1f3",
         "bc64fb23e435bec4a6c7cdf19343eb73dee42c7576a70cc202ab5e94207f0759",
         "ca27812579f7fd8159c92517174fe9ed534b468ce7df86094ec2ad7d7bd0572b",
         "efc2839e28fc1cbcbcceca3b50b8768edb64b22983a695b29cbfe322cdc1133e",

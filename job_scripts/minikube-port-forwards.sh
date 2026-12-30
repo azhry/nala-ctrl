@@ -617,8 +617,9 @@ resolve_missing_kubeconfig(){
 }
 save_state(){ local data=$1 tmp="$state_file.tmp.$$";printf '%s\n' "$data">"$tmp"&&chmod 600 "$tmp" 2>/dev/null||return 1;mv -f "$tmp" "$state_file"; }
 report_mapping(){
-  local name=$1 port=$2 remote=$3 status=$4
+  local name=$1 port=$2 remote=$3 status=$4 detail=${5:-}
   printf '%s | local %s -> remote %s | %s' "$name" "$port" "$remote" "$status"
+  if [[ "$status" == 'NOT HEALTHY' && -n "$detail" ]];then printf ' (%s)' "$detail";fi
   printf '\n'
 }
 report_replaced_mapping(){
