@@ -146,10 +146,11 @@ ps_request(){
   printf '%s' "$response"
 }
 port_is_excluded(){
-  local result
+  local result status
   (( windows_mode ))||return 1
-  result=$(ps_request "$(jq -cn --argjson port "$1" '{action:"excluded-port",port:$port}')")||return 1
-  [[ "$(jq -r 'select(type=="object" and .known==true and .excluded==true) | .excluded'<<<"$result" 2>/dev/null)" == true ]]
+  result=$(ps_request "$(jq -cn --argjson port "$1" '{action:"excluded-port",port:$port}')")||{ status=$?;return "$status"; }
+  jq -e 'type=="object" and .known==true and (.excluded|type=="boolean")' >/dev/null 2>&1<<<"$result"||return 2
+  jq -e '.excluded==true' >/dev/null 2>&1<<<"$result"
 }
 ps_start(){
   local encoded ready
@@ -286,7 +287,7 @@ duration_seconds(){
 parse_args(){
   local -n args_ref=$1
   local i arg name value cmd=-1 res='' map='' addr='127.0.0.1,::1'
-  parsed_lp='';parsed_rp='';parsed_addr_json='';parsed_kubeconfig='';parsed_context='';parsed_namespace='';parsed_resource='';parsed_pod_running_timeout='1m0s';parsed_pod_running_timeout_seconds=60
+  parsed_lp='';parsed_rp='';parsed_map_index=-1;parsed_addr_json='';parsed_kubeconfig='';parsed_context='';parsed_namespace='';parsed_resource='';parsed_pod_running_timeout='1m0s';parsed_pod_running_timeout_seconds=60
   for ((i=0;i<${#args_ref[@]};i++));do if [[ "${args_ref[$i]}" == port-forward ]];then ((cmd<0))||return 1;cmd=$i;fi;done
   ((cmd>=0))||return 1
   for ((i=0;i<${#args_ref[@]};i++));do
@@ -305,7 +306,7 @@ parse_args(){
       continue
     fi
     ((i>=cmd))||return 1
-    if [[ -z "$res" ]];then res=$arg;elif [[ -z "$map" ]];then map=$arg;else return 1;fi
+    if [[ -z "$res" ]];then res=$arg;elif [[ -z "$map" ]];then map=$arg;parsed_map_index=$i;else return 1;fi
   done
   valid_resource "$res"||return 1
   parsed_resource=$res
@@ -430,6 +431,49 @@ make_spec(){
   fi
   id=$(jq -cn --arg e "$exe_id" --arg c "$cwd_id" --argjson a "$args_json" '[$e,$c,$a]|@json')
   jq -cn --arg id "$id" --arg e "$exe" --arg c "$cwd" --argjson a "$args_json" --argjson lp "$parsed_lp" --argjson rp "$parsed_rp" --argjson add "$parsed_addr_json" '{id:$id,executable:$e,workingDir:$c,args:$a,localPort:$lp,remotePort:$rp,addresses:$add}'
+}
+
+reassignment_port_min=30000
+reassignment_port_max=32767
+reassignment_port_attempts=256
+reassignment_port_step=137
+reserved_reassignment_ports=()
+find_reassignment_port(){
+  local old_port=$1 index candidate offset owner_json owner_count status used_port reserved
+  local port_count=$((reassignment_port_max-reassignment_port_min+1))
+  offset=$((old_port%port_count))
+  for ((index=0;index<reassignment_port_attempts;index++));do
+    candidate=$((reassignment_port_min+((offset+index*reassignment_port_step)%port_count)))
+    if jq -e --argjson port "$candidate" 'any(.[];.localPort==$port)' >/dev/null 2>&1<<<"$specs";then continue;fi
+    reserved=0
+    for used_port in "${reserved_reassignment_ports[@]}";do if [[ "$used_port" == "$candidate" ]];then reserved=1;break;fi;done
+    ((reserved))&&continue
+    owner_json=$(owners "$candidate")||return 2
+    jq -e 'type=="array" and all(.[];(.pid|type=="number") and (.address|type=="string"))' >/dev/null 2>&1<<<"$owner_json"||return 2
+    owner_count=$(jq 'length'<<<"$owner_json")||return 2
+    ((owner_count==0))||continue
+    if ((windows_mode));then
+      port_is_excluded "$candidate";status=$?
+      ((status==0))&&continue
+      ((status==1))||return 2
+    fi
+    printf '%s' "$candidate"
+    return 0
+  done
+  return 1
+}
+reassign_spec_local_port(){
+  local spec=$1 new_port=$2 index args_json new_spec old_id
+  local -a command_args
+  mapfile -t command_args < <(jq -r '.args[]'<<<"$spec")
+  parse_args command_args||return 1
+  index=$parsed_map_index
+  ((index>=0))||return 1
+  [[ "$new_port" =~ ^[0-9]{1,5}$ ]]&&((new_port>=reassignment_port_min&&new_port<=reassignment_port_max))||return 1
+  args_json=$(jq -cn --argjson args "$(jq -c '.args'<<<"$spec")" --argjson index "$index" --arg mapping "${new_port}:${parsed_rp}" '$args|.[$index]=$mapping')||return 1
+  new_spec=$(make_spec "$(jq -r '.executable'<<<"$spec")" "$(jq -r '.workingDir'<<<"$spec")" "$args_json")||return 1
+  old_id=$(jq -r '.recoveredFrom // .id'<<<"$spec")||return 1
+  jq -cn --argjson spec "$new_spec" --arg old "$old_id" '$spec+{recoveredFrom:$old}'
 }
 discover(){
   local data=$1 item spec;live='[]'
@@ -618,8 +662,13 @@ resolve_missing_kubeconfig(){
 save_state(){ local data=$1 tmp="$state_file.tmp.$$";printf '%s\n' "$data">"$tmp"&&chmod 600 "$tmp" 2>/dev/null||return 1;mv -f "$tmp" "$state_file"; }
 report_mapping(){
   local name=$1 port=$2 remote=$3 status=$4 detail=${5:-}
+  if [[ -n "${reassigned_from:-}" ]];then
+    if [[ "$status" == 'NOT HEALTHY' ]];then [[ -z "$detail" ]]||detail="$detail; ";detail+="reassigned from local $reassigned_from"
+    elif [[ "$status" == 'HEALTHY' ]];then detail="reassigned from local $reassigned_from";fi
+  fi
   printf '%s | local %s -> remote %s | %s' "$name" "$port" "$remote" "$status"
   if [[ "$status" == 'NOT HEALTHY' && -n "$detail" ]];then printf ' (%s)' "$detail";fi
+  if [[ "$status" == 'HEALTHY' && -n "${reassigned_from:-}" ]];then printf ' (%s)' "$detail";fi
   printf '\n'
 }
 report_replaced_mapping(){
@@ -682,6 +731,7 @@ if [[ "$(jq 'length'<<<"$specs")" == 0 ]];then printf 'No eligible kubectl port-
 while IFS= read -r spec;do
   [[ -n "$spec" ]]||continue
   id=$(jq -r '.id'<<<"$spec");port=$(jq -r '.localPort'<<<"$spec");remote=$(jq -r '.remotePort'<<<"$spec")
+  reassigned_from=''
   mapping_args=();mapfile -t mapping_args < <(jq -r '.args[]'<<<"$spec")
   if ! parse_args mapping_args;then report_mapping 'unknown forward' "$port" "$remote" 'NOT HEALTHY' 'saved command could not be parsed';unavailable_count=$((unavailable_count+1));continue;fi
   forward_name=$parsed_resource
@@ -691,8 +741,6 @@ while IFS= read -r spec;do
   os=$(owners "$port")|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'local port owner could not be inspected';unavailable_count=$((unavailable_count+1));continue; }
   jq -e 'type=="array" and all(.[];(.pid|type=="number") and (.address|type=="string"))' >/dev/null 2>&1<<<"$os"|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'local port owner identity is invalid';unavailable_count=$((unavailable_count+1));continue; }
   oc=$(jq '[.[].pid]|unique|length'<<<"$os")
-  if jq -e 'any(.[];(.address|test("^(127\\.|::1$)"))|not)' >/dev/null 2>&1<<<"$os";then report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'non-loopback owner left untouched';unavailable_count=$((unavailable_count+1));continue;fi
-  if ((oc>1));then report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'multiple local owners left untouched';unavailable_count=$((unavailable_count+1));continue;fi
   current='';if ((mc==1));then current=$(jq -c '.[0]'<<<"$matches");fi
   if ((oc>0));then
     owner_pid=$(jq -r '.[0].pid'<<<"$os")
@@ -700,13 +748,31 @@ while IFS= read -r spec;do
     if ((mc==1))&&[[ "$(jq -r '.pid'<<<"$current")" == "$owner_pid" ]];then exact_owner=1;fi
     if ((exact_owner));then
       if probe "$spec";then report_mapping "$forward_name" "$port" "$remote" 'HEALTHY';healthy_count=$((healthy_count+1));continue;fi
+      report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'matching kubectl owner did not respond; left untouched';unavailable_count=$((unavailable_count+1));continue
     else
       owner_spec=$(matching_live_owner "$spec" "$os")||owner_spec=''
       if [[ -n "$owner_spec" ]];then
         if probe "$spec";then report_mapping "$forward_name" "$port" "$remote" 'HEALTHY' 'verified matching kubectl forward';healthy_count=$((healthy_count+1));continue;fi
         report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'matching kubectl owner did not respond; left untouched';unavailable_count=$((unavailable_count+1));continue
       fi
-      report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'different process owns the port; left untouched';unavailable_count=$((unavailable_count+1));continue
+      conflict_reason='different process owns the port; left untouched'
+      if jq -e 'any(.[];(.address|test("^(127\\.|::1$)"))|not)' >/dev/null 2>&1<<<"$os";then conflict_reason='non-loopback owner left untouched'
+      elif ((oc>1));then conflict_reason='multiple local owners left untouched';fi
+      if ((mc==0));then
+        replacement_port=$(find_reassignment_port "$port");replacement_status=$?
+        if ((replacement_status==0));then
+          replacement_spec=$(reassign_spec_local_port "$spec" "$replacement_port")|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'saved mapping could not be reassigned safely';unavailable_count=$((unavailable_count+1));continue; }
+          reassigned_from=$port
+          reserved_reassignment_ports+=("$replacement_port")
+          spec=$replacement_spec;port=$replacement_port
+        else
+          if ((replacement_status==2));then conflict_detail="$conflict_reason; replacement port safety could not be verified"
+          else conflict_detail="$conflict_reason; no free replacement port was found in 30000-32767";fi
+          report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' "$conflict_detail";unavailable_count=$((unavailable_count+1));continue
+        fi
+      else
+        report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' "$conflict_reason";unavailable_count=$((unavailable_count+1));continue
+      fi
     fi
   fi
   if ((mc>1));then report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'multiple matching kubectl processes';unavailable_count=$((unavailable_count+1));continue;fi
