@@ -16,6 +16,18 @@ import (
 	"time"
 )
 
+func TestFirstJobSummaryPrefersUnhealthyMappingWhenRunFails(t *testing.T) {
+	output := []string{
+		"service/harbor-registry | local 5000 -> remote 5000 | HEALTHY",
+		"service/harbor-portal | local 50460 -> remote 80 | NOT HEALTHY (non-loopback owner left untouched)",
+	}
+	got := firstJobSummary(output, 1)
+	want := output[1]
+	if got != want {
+		t.Fatalf("failed job summary = %q, want first unhealthy mapping %q", got, want)
+	}
+}
+
 func TestNextJobRunAtUsesLocalOffsetAndInterval(t *testing.T) {
 	location := time.FixedZone("task-zone", 7*60*60)
 	current := time.Date(2026, time.November, 15, 10, 5, 0, 0, location)
