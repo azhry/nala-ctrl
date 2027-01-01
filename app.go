@@ -178,6 +178,10 @@ func (p *ProjectManager) SyncProjectGitWithMain(projectID string) (*GitBranchSta
 	return p.manager.SyncProjectGitWithMain(projectID)
 }
 
+func (p *ProjectManager) SyncProjectGitBranchesWithLatestMain(projectID string) (*GitBranchState, error) {
+	return p.manager.SyncProjectGitBranchesWithLatestMain(projectID)
+}
+
 func (p *ProjectManager) RunProject(projectID string) (RunResult, error) {
 	return p.manager.RunProject(projectID)
 }

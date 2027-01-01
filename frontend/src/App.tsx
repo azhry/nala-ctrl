@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, FormEvent, RefObject, SetStateAction } from 'react';
-import { ChooseFolder, CreateConfig, FixDocker, GetHeadlessAPIStatus, GetProjectDetails, GetProjectGitBranchState, GetProjectStatus, GetWorkspace, RunProject, StartHeadlessAPI, StopHeadlessAPI, StopProject, SyncProjectGitWithMain, SwitchProjectGitBranch, TerminatePortOwnerAndRun } from '../wailsjs/go/main/ProjectManager';
+import { ChooseFolder, CreateConfig, FixDocker, GetHeadlessAPIStatus, GetProjectDetails, GetProjectGitBranchState, GetProjectStatus, GetWorkspace, RunProject, StartHeadlessAPI, StopHeadlessAPI, StopProject, SyncProjectGitBranchesWithLatestMain, SyncProjectGitWithMain, SwitchProjectGitBranch, TerminatePortOwnerAndRun } from '../wailsjs/go/main/ProjectManager';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import { Icon } from './icons';
 import type { CreateProjectInput, GitBranchState, ProcessIdentity, Project, ProjectDetails, ProjectLogEvent, ProjectStateEvent, ServiceRuntimeStatus, WorkspaceState } from './types';
@@ -1041,8 +1041,11 @@ function ProjectBranchControl({ project }: { project: Project }) {
   const [loading, setLoading] = useState(true);
   const [switching, setSwitching] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncingBoth, setSyncingBoth] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
+  const [syncBothError, setSyncBothError] = useState('');
+  const [syncBothStatus, setSyncBothStatus] = useState('');
   const requestVersion = useRef(0);
   const projectId = project.id;
 
@@ -1051,6 +1054,8 @@ function ProjectBranchControl({ project }: { project: Project }) {
     setLoading(true);
     setError('');
     setStatus('');
+    setSyncBothError('');
+    setSyncBothStatus('');
 
     try {
       const next = await GetProjectGitBranchState(projectId);
@@ -1074,6 +1079,9 @@ function ProjectBranchControl({ project }: { project: Project }) {
     setStatus('');
     setSwitching(false);
     setSyncing(false);
+    setSyncingBoth(false);
+    setSyncBothError('');
+    setSyncBothStatus('');
     void refreshBranchState();
     return () => { requestVersion.current += 1; };
   }, [refreshBranchState]);
@@ -1086,6 +1094,7 @@ function ProjectBranchControl({ project }: { project: Project }) {
     && !loading
     && !switching
     && !syncing
+    && !syncingBoth
     && selectedBranch
     && selectedBranch !== branchState.currentBranch,
   );
@@ -1094,7 +1103,16 @@ function ProjectBranchControl({ project }: { project: Project }) {
     && branchState.currentBranch
     && !loading
     && !switching
-    && !syncing,
+    && !syncing
+    && !syncingBoth,
+  );
+  const canSyncBoth = Boolean(
+    branchState?.available
+    && branchState.currentBranch
+    && !loading
+    && !switching
+    && !syncing
+    && !syncingBoth,
   );
 
   const switchBranch = async () => {
@@ -1177,6 +1195,45 @@ function ProjectBranchControl({ project }: { project: Project }) {
     }
   };
 
+  const syncBothBranches = async () => {
+    if (!canSyncBoth || !branchState?.currentBranch) return;
+
+    const version = requestVersion.current;
+    setSyncingBoth(true);
+    setSyncBothError('');
+    setSyncBothStatus('Syncing both branches to the latest main…');
+
+    try {
+      let syncedState: GitBranchState;
+      try {
+        syncedState = await SyncProjectGitBranchesWithLatestMain(projectId);
+      } catch (caught) {
+        if (requestVersion.current !== version) return;
+        setSyncBothError(`Could not sync both branches: ${errorMessage(caught)}`);
+        setSyncBothStatus('');
+        return;
+      }
+
+      if (requestVersion.current !== version) return;
+      setBranchState(syncedState);
+      setSelectedBranch(syncedState.currentBranch || syncedState.branches[0] || '');
+
+      try {
+        const refreshed = await GetProjectGitBranchState(projectId);
+        if (requestVersion.current !== version) return;
+        setBranchState(refreshed);
+        setSelectedBranch(refreshed.currentBranch || refreshed.branches[0] || '');
+        setSyncBothStatus('Synced both branches to the latest main.');
+      } catch (caught) {
+        if (requestVersion.current !== version) return;
+        setSyncBothError(`Synced both branches, but couldn't refresh branch details: ${errorMessage(caught)}`);
+        setSyncBothStatus('');
+      }
+    } finally {
+      if (requestVersion.current === version) setSyncingBoth(false);
+    }
+  };
+
   return (
     <section className="branch-control" aria-labelledby="branch-control-title">
       <div className="branch-control-summary">
@@ -1211,7 +1268,7 @@ function ProjectBranchControl({ project }: { project: Project }) {
                 setError('');
                 setStatus('');
               }}
-              disabled={loading || switching || syncing || !branchOptions.length}
+              disabled={loading || switching || syncing || syncingBoth || !branchOptions.length}
               aria-describedby="project-branch-feedback"
             >
               {!branchOptions.length && <option value="">No local branches found</option>}
@@ -1233,6 +1290,18 @@ function ProjectBranchControl({ project }: { project: Project }) {
               </button>
             </div>
           </div>
+          <div className="branch-control-actions branch-control-actions-full">
+            <button
+              className="secondary-button branch-both-sync-button"
+              type="button"
+              onClick={() => void syncBothBranches()}
+              disabled={!canSyncBoth}
+              aria-busy={syncingBoth}
+              aria-describedby="project-branch-both-feedback"
+            >
+              {syncingBoth ? 'Syncing both branches…' : 'Sync both branches to latest main'}
+            </button>
+          </div>
           <p
             id="project-branch-feedback"
             className={`branch-message${error ? ' branch-message-error' : status ? ' branch-message-success' : ''}`}
@@ -1240,6 +1309,15 @@ function ProjectBranchControl({ project }: { project: Project }) {
             aria-live={error ? 'assertive' : 'polite'}
           >
             {error || status || (branchState.currentBranch ? '' : 'No branch is currently checked out. Sync with main requires a named local branch.')}
+          </p>
+          <p
+            id="project-branch-both-feedback"
+            className={`branch-message${syncBothError ? ' branch-message-error' : syncBothStatus && !syncingBoth ? ' branch-message-success' : ''}`}
+            role={syncBothError ? 'alert' : 'status'}
+            aria-live={syncBothError ? 'assertive' : 'polite'}
+            aria-busy={syncingBoth}
+          >
+            {syncBothError || syncBothStatus || (branchState.currentBranch ? '' : 'Syncing both branches requires a named local branch.')}
           </p>
         </>
       ) : (
