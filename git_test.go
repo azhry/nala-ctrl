@@ -134,7 +134,7 @@ func TestSyncProjectGitWithMainFastForwardsWithoutSwitchingBranches(t *testing.T
 	}
 }
 
-func TestSyncProjectGitWithMainMergesDivergedCurrentBranch(t *testing.T) {
+func TestSyncProjectGitWithMainUpdatesLocalMainAndMergesDivergedCurrentBranch(t *testing.T) {
 	manager, project, gitPath, _, upstream := gitSyncTestProject(t)
 	gitTestCommand(t, gitPath, project.Folder, "switch", "feature/azh-523")
 	gitTestCommitFile(t, gitPath, project.Folder, "from-feature.txt", "feature update\n", "feature update")
@@ -153,12 +153,102 @@ func TestSyncProjectGitWithMainMergesDivergedCurrentBranch(t *testing.T) {
 			t.Fatalf("merged file %q is unavailable: %v", name, err)
 		}
 	}
+	localMain, err := runGit(gitPath, project.Folder, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMain, err := runGit(gitPath, upstream, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localMain != remoteMain {
+		t.Fatalf("local main = %s, want fetched remote main %s", localMain, remoteMain)
+	}
 	parents, err := runGit(gitPath, project.Folder, "rev-list", "--parents", "-n", "1", "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(strings.Fields(parents)) != 3 {
 		t.Fatalf("merge commit parents = %q, want one commit with two parents", parents)
+	}
+}
+
+func TestSyncProjectGitWithMainCreatesMissingLocalMainAndMergesCurrentBranch(t *testing.T) {
+	manager, project, gitPath, _, upstream := gitSyncTestProject(t)
+	gitTestCommand(t, gitPath, project.Folder, "switch", "feature/azh-523")
+	gitTestCommand(t, gitPath, project.Folder, "branch", "-D", "main")
+	gitTestCommitFile(t, gitPath, upstream, "from-main.txt", "main update\n", "main update")
+	gitTestCommand(t, gitPath, upstream, "push", "origin", "main")
+
+	state, err := manager.SyncProjectGitWithMain(project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.CurrentBranch != "feature/azh-523" {
+		t.Fatalf("current branch after sync = %q, want feature/azh-523", state.CurrentBranch)
+	}
+	localMain, err := runGit(gitPath, project.Folder, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMain, err := runGit(gitPath, upstream, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localMain != remoteMain {
+		t.Fatalf("created local main = %s, want fetched remote main %s", localMain, remoteMain)
+	}
+	if _, err := os.Stat(filepath.Join(project.Folder, "from-main.txt")); err != nil {
+		t.Fatalf("main update was not merged into the checked-out branch: %v", err)
+	}
+}
+
+func TestSyncProjectGitWithMainRefusesDivergedLocalMainWithoutChangingRefs(t *testing.T) {
+	manager, project, gitPath, _, upstream := gitSyncTestProject(t)
+	gitTestCommitFile(t, gitPath, project.Folder, "local-main.txt", "local main commit\n", "local main commit")
+	gitTestCommand(t, gitPath, project.Folder, "switch", "feature/azh-523")
+	gitTestCommitFile(t, gitPath, upstream, "from-main.txt", "remote main commit\n", "remote main commit")
+	gitTestCommand(t, gitPath, upstream, "push", "origin", "main")
+
+	localMainBefore, err := runGit(gitPath, project.Folder, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureBefore, err := runGit(gitPath, project.Folder, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SyncProjectGitWithMain(project.ID); err == nil || !strings.Contains(err.Error(), "diverged") {
+		t.Fatalf("sync error = %v, want local main divergence refusal", err)
+	}
+
+	state, err := manager.GetProjectGitBranchState(project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.CurrentBranch != "feature/azh-523" {
+		t.Fatalf("current branch after refused sync = %q, want feature/azh-523", state.CurrentBranch)
+	}
+	localMainAfter, err := runGit(gitPath, project.Folder, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureAfter, err := runGit(gitPath, project.Folder, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localMainAfter != localMainBefore {
+		t.Fatalf("local main changed from %s to %s after refused sync", localMainBefore, localMainAfter)
+	}
+	if featureAfter != featureBefore {
+		t.Fatalf("feature branch changed from %s to %s after refused sync", featureBefore, featureAfter)
+	}
+	status, err := runGit(gitPath, project.Folder, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "" {
+		t.Fatalf("working tree after refused sync = %q, want clean", status)
 	}
 }
 
@@ -203,9 +293,10 @@ func TestSyncProjectGitWithMainRefusesDirtyTreeBeforeFetch(t *testing.T) {
 
 func TestSyncProjectGitWithMainAbortsConflictAndPreservesCurrentBranch(t *testing.T) {
 	manager, project, gitPath, _, upstream := gitSyncTestProject(t)
+	gitTestCommand(t, gitPath, project.Folder, "switch", "feature/azh-523")
 	gitTestCommitFile(t, gitPath, upstream, "branch.txt", "upstream main edit\n", "upstream main edit")
 	gitTestCommand(t, gitPath, upstream, "push", "origin", "main")
-	gitTestCommitFile(t, gitPath, project.Folder, "branch.txt", "local branch edit\n", "local branch edit")
+	gitTestCommitFile(t, gitPath, project.Folder, "branch.txt", "local feature edit\n", "local feature edit")
 
 	if _, err := manager.SyncProjectGitWithMain(project.ID); err == nil || !strings.Contains(err.Error(), "conflicted") || !strings.Contains(err.Error(), "aborted") {
 		t.Fatalf("sync error = %v, want reported and aborted conflict", err)
@@ -214,8 +305,8 @@ func TestSyncProjectGitWithMainAbortsConflictAndPreservesCurrentBranch(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.CurrentBranch != "main" {
-		t.Fatalf("current branch after aborted conflict = %q, want main", state.CurrentBranch)
+	if state.CurrentBranch != "feature/azh-523" {
+		t.Fatalf("current branch after aborted conflict = %q, want feature/azh-523", state.CurrentBranch)
 	}
 	status, err := runGit(gitPath, project.Folder, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
@@ -228,8 +319,19 @@ func TestSyncProjectGitWithMainAbortsConflictAndPreservesCurrentBranch(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(contents)) != "local branch edit" {
-		t.Fatalf("file after aborted conflict = %q, want local branch contents", contents)
+	if strings.TrimSpace(string(contents)) != "local feature edit" {
+		t.Fatalf("file after aborted conflict = %q, want local feature contents", contents)
+	}
+	localMain, err := runGit(gitPath, project.Folder, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMain, err := runGit(gitPath, upstream, "rev-parse", "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localMain != remoteMain {
+		t.Fatalf("local main = %s after conflict, want remote main %s", localMain, remoteMain)
 	}
 }
 

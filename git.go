@@ -108,7 +108,7 @@ func (m *Manager) SyncProjectGitWithMain(projectID string) (*GitBranchState, err
 		return nil, errors.New("another Git operation is in progress; finish or abort it before syncing with main")
 	}
 
-	if err := runGitQuiet(gitPath, state.RepositoryRoot, "fetch", "--no-tags", "origin", "refs/heads/main"); err != nil {
+	if err := runGitQuiet(gitPath, state.RepositoryRoot, "fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main"); err != nil {
 		return nil, errors.New("fetch origin/main failed; check that the origin remote has a reachable main branch")
 	}
 
@@ -126,22 +126,111 @@ func (m *Manager) SyncProjectGitWithMain(projectID string) (*GitBranchState, err
 	if status != "" {
 		return nil, errors.New("the working tree changed while fetching; no merge was attempted")
 	}
+	inProgress, err = gitOperationInProgress(gitPath, state.RepositoryRoot)
+	if err != nil {
+		return nil, fmt.Errorf("check for another Git operation after fetching origin/main: %w", err)
+	}
+	if inProgress {
+		return nil, errors.New("another Git operation started while fetching origin/main; no merge was attempted")
+	}
 
-	if err := runGitQuiet(gitPath, state.RepositoryRoot, "merge", "--no-edit", "FETCH_HEAD"); err != nil {
+	if currentBranch == "main" {
+		if err := runGitQuiet(gitPath, state.RepositoryRoot, "merge", "--ff-only", "refs/remotes/origin/main"); err != nil {
+			return nil, errors.New("local main cannot be fast-forwarded to origin/main; local commits were left unchanged")
+		}
+		return readGitBranchState(folder)
+	}
+
+	if err := updateLocalMainFromOrigin(gitPath, state.RepositoryRoot); err != nil {
+		return nil, err
+	}
+
+	currentBranch, err = runGit(gitPath, state.RepositoryRoot, "branch", "--show-current")
+	if err != nil || currentBranch != state.CurrentBranch {
+		return nil, errors.New("the checked-out branch changed while updating local main; no merge was attempted")
+	}
+	status, err = runGit(gitPath, state.RepositoryRoot, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return nil, errors.New("could not confirm the Git working tree before merging local main")
+	}
+	if status != "" {
+		return nil, errors.New("the working tree changed while updating local main; no merge was attempted")
+	}
+	inProgress, err = gitOperationInProgress(gitPath, state.RepositoryRoot)
+	if err != nil {
+		return nil, fmt.Errorf("check for another Git operation before merging local main: %w", err)
+	}
+	if inProgress {
+		return nil, errors.New("another Git operation started while updating local main; no merge was attempted")
+	}
+
+	if err := runGitQuiet(gitPath, state.RepositoryRoot, "merge", "--no-edit", "refs/heads/main"); err != nil {
 		unmerged, unmergedErr := runGit(gitPath, state.RepositoryRoot, "ls-files", "--unmerged")
 		conflicted := unmergedErr == nil && unmerged != ""
 		if gitRefExists(gitPath, state.RepositoryRoot, "MERGE_HEAD") {
 			if abortErr := runGitQuiet(gitPath, state.RepositoryRoot, "merge", "--abort"); abortErr != nil {
-				return nil, errors.New("merge of origin/main failed and Git could not abort it; finish or abort the merge manually")
+				return nil, errors.New("merge of local main failed and Git could not abort it; finish or abort the merge manually")
 			}
 		}
 		if conflicted {
-			return nil, errors.New("merge of origin/main conflicted; the merge was aborted and the checked-out branch was left unchanged")
+			return nil, errors.New("merge of local main conflicted; the merge was aborted and the checked-out branch was left unchanged")
 		}
-		return nil, errors.New("merge of origin/main failed; any in-progress merge was aborted")
+		return nil, errors.New("merge of local main failed; any in-progress merge was aborted")
 	}
 
 	return readGitBranchState(folder)
+}
+
+func updateLocalMainFromOrigin(gitPath, repositoryRoot string) error {
+	remoteMain, err := runGit(gitPath, repositoryRoot, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+	if err != nil {
+		return errors.New("origin/main was unavailable after fetch; local main was left unchanged")
+	}
+	localMain, err := runGit(gitPath, repositoryRoot, "rev-parse", "--verify", "refs/heads/main^{commit}")
+	if err != nil {
+		if gitRefExists(gitPath, repositoryRoot, "refs/heads/main") {
+			return errors.New("local main could not be read; it was left unchanged")
+		}
+		if err := runGitQuiet(gitPath, repositoryRoot, "branch", "--track", "main", "refs/remotes/origin/main"); err != nil {
+			return errors.New("could not create local main from origin/main")
+		}
+		return nil
+	}
+	if localMain == remoteMain {
+		return nil
+	}
+
+	localIsAncestor, err := gitIsAncestor(gitPath, repositoryRoot, "refs/heads/main", "refs/remotes/origin/main")
+	if err != nil {
+		return fmt.Errorf("compare local main with origin/main: %w", err)
+	}
+	if localIsAncestor {
+		if err := runGitQuiet(gitPath, repositoryRoot, "branch", "--force", "main", "refs/remotes/origin/main"); err != nil {
+			return errors.New("could not fast-forward local main to origin/main; local main was left unchanged")
+		}
+		return nil
+	}
+
+	originIsAncestor, err := gitIsAncestor(gitPath, repositoryRoot, "refs/remotes/origin/main", "refs/heads/main")
+	if err != nil {
+		return fmt.Errorf("compare origin/main with local main: %w", err)
+	}
+	if originIsAncestor {
+		return nil
+	}
+	return errors.New("local main and origin/main have diverged; local main was left unchanged")
+}
+
+func gitIsAncestor(gitPath, repositoryRoot, ancestor, descendant string) (bool, error) {
+	err := exec.Command(gitPath, "-C", repositoryRoot, "merge-base", "--is-ancestor", ancestor, descendant).Run()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("git merge-base --is-ancestor failed: %w", err)
 }
 
 func (m *Manager) projectFolder(projectID string) (string, error) {
