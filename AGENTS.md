@@ -34,6 +34,13 @@
 - If an item is impossible, blocked, or needs human intervention, stop immediately and report the item, the exact reason, and what the user must provide or decide. Do not skip it, substitute an untestable claim, or continue as if it passed.
 - Complete every checklist item, run each item's verification, and report each result before declaring the task complete.
 
+## Pre-implementation tool readiness
+
+- **Fresh Git baseline.** Before implementation, run `git fetch origin` and capture its immediate exit status. If the fetch fails, stop and report the exact error. Record the fetched `origin/main` SHA, the current branch, and the result of `git rev-list --left-right --count HEAD...origin/main`. In that command's output, the first number is current-branch-only and the second is `origin/main`-only; the second number must be `0`, so the task branch contains the fetched `origin/main` commit. If the checkout is behind or unrelated, do not edit it; reload instructions from the fetched `origin/main` or create an isolated worktree from it.
+- **Branch and GitHub access.** Start new work from `main` on a `task/<topic>` branch based on the fetched `origin/main`. For a fix to an existing PR, continue from that PR's branch and compare it with its base. Preserve unrelated changes and use an isolated worktree when needed. Reuse the GitHub CLI authentication and repository-access preflight in `Credentials and delivery preflight`; do not skip or duplicate that gate.
+- **Conditional Nala Ctrl desktop readiness.** When acceptance depends on local services managed by Nala Ctrl, use read-only `GET http://127.0.0.1:47654/v1/health` and require HTTP 200 with `{"ok":true,"mode":"desktop"}`. Then use `GET http://127.0.0.1:47654/v1/workspace` to confirm the primary checkout is loaded and verify the exact task-relevant service ID is present. Do not start or stop a service, load a project, or start a headless API just to make a readiness probe pass. If either required response is unavailable or does not match, stop before source edits and report the exact blocker. For tasks whose acceptance does not depend on local services, mark this desktop check not applicable and skip it.
+- **Proceed or stop.** Confirm every applicable tool and access check before source edits. If a required check fails or cannot be performed, stop and report it. Keep credentials and configured environment values out of the report.
+
 ## Branches and publication
 
 - Start new work from `main` on a `task/<topic>` branch.
