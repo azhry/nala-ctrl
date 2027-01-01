@@ -9,17 +9,26 @@ for required in jq tr; do
   fi
 done
 
-# Native Windows tools commonly emit CRLF even when their stdout is a pipe.
-# Strip only transport carriage returns so jq's JSON and raw values parse the
-# same in Git Bash and on Unix.
+# Strip transport CR so jq parses Windows output the same in Git Bash and on Unix.
 jq(){
   local output jq_status
-  output=$(command jq "$@")
+  output=$(command "$jq_binary" "$@")
   jq_status=$?
   output=${output//$'\r'/}
   printf '%s\n' "$output"
   return "$jq_status"
 }
+json_ws(){ local s=$1 i=$2 c;local n=${#s};while ((i<n));do c=${s:i:1};case "$c" in ' '|$'\t'|$'\n'|$'\r')((i++));;*)break;;esac;done;JSON_I=$i; }
+json_decode(){ local s=$1 o='' c h l code i=0;local n=${#s};while ((i<n));do c=${s:i:1};if [[ $c != "\\" ]];then o+=$c;((i++));continue;fi;((i++));((i<n))||return 1;c=${s:i:1};((i++));case "$c" in '"')o+='"';;"\\")o+='\';;/)o+='/';;b)o+=$'\b';;f)o+=$'\f';;n)o+=$'\n';;r)o+=$'\r';;t)o+=$'\t';;u)((i+4<=n))||return 1;h=${s:i:4};[[ $h =~ ^[0-9A-Fa-f]{4}$ ]]||return 1;code=$((16#$h));((i+=4));if ((code>=0xD800&&code<=0xDBFF));then ((i+6<=n))||return 1;[[ ${s:i:2} == '\u' ]]||return 1;h=${s:i+2:4};[[ $h =~ ^[0-9A-Fa-f]{4}$ ]]||return 1;l=$((16#$h));((l>=0xDC00&&l<=0xDFFF))||return 1;code=$((0x10000+((code-0xD800)<<10)+(l-0xDC00)));((i+=6));elif ((code>=0xDC00&&code<=0xDFFF))||((code==0));then return 1;fi;if ((code<=0xFFFF));then printf -v h '%04x' "$code";printf -v c '%b' "\\u$h";else l=$((0xF0|(code>>18)));((l<<=8));((l|=0x80|((code>>12)&0x3F)));((l<<=8));((l|=0x80|((code>>6)&0x3F)));((l<<=8));((l|=0x80|(code&0x3F)));printf -v h '%08x' "$l";printf -v c '%b' "\\x${h:0:2}\\x${h:2:2}\\x${h:4:2}\\x${h:6:2}";fi;o+=$c;;*)return 1;;esac;done;JSON_DECODED=$o; }
+json_field_raw(){ local s=$1 w=$2 i=0 c ks ke kr vs depth ins esc;local n=${#s};[[ $n -ge 2&&${s:0:1} == '{' ]]||return 1;((i++));while ((i<n));do json_ws "$s" "$i";i=$JSON_I;((i<n))||return 1;c=${s:i:1};[[ $c == '}' ]]&&return 1;[[ $c == '"' ]]||return 1;((i++));ks=$i;while ((i<n));do c=${s:i:1};if [[ $c == "\\" ]];then ((i+=2));continue;fi;[[ $c == '"' ]]&&break;((i++));done;((i<n))||return 1;ke=$i;kr=${s:ks:ke-ks};((i++));json_ws "$s" "$i";i=$JSON_I;[[ ${s:i:1} == ':' ]]||return 1;((i++));json_ws "$s" "$i";i=$JSON_I;((i<n))||return 1;vs=$i;c=${s:i:1};if [[ $c == '"' ]];then ((i++));while ((i<n));do c=${s:i:1};if [[ $c == "\\" ]];then ((i+=2));continue;fi;[[ $c == '"' ]]&&{ ((i++));break;};((i++));done;((i<=n))||return 1;elif [[ $c == '['||$c == '{' ]];then depth=0;ins=0;esc=0;while ((i<n));do c=${s:i:1};if ((ins));then if ((esc));then esc=0;elif [[ $c == "\\" ]];then esc=1;elif [[ $c == '"' ]];then ins=0;fi;else case "$c" in '"')ins=1;;'['|'{')((depth++));;']'|'}')((depth--));if ((depth==0));then ((i++));break;fi;;esac;fi;((i++));done;((depth==0))||return 1;else while ((i<n));do c=${s:i:1};case "$c" in ','|'}'|' '|$'\t'|$'\n'|$'\r')break;;esac;((i++));done;fi;if [[ $kr == "$w" ]];then JSON_RAW=${s:vs:i-vs};return 0;fi;json_ws "$s" "$i";i=$JSON_I;[[ ${s:i:1} == ',' ]]&&{ ((i++));continue;};return 1;done;return 1; }
+json_field_string(){ json_field_raw "$1" "$2"||return 1;local r=$JSON_RAW;[[ ${#r} -ge 2&&${r:0:1} == '"'&&${r:${#r}-1:1} == '"' ]]||return 1;json_decode "${r:1:${#r}-2}"||return 1;JSON_STRING=$JSON_DECODED; }
+json_field_number(){ json_field_raw "$1" "$2"||return 1;[[ $JSON_RAW =~ ^[0-9]+$ ]]||return 1;JSON_NUMBER=$JSON_RAW; }
+json_string_array(){ local s=$1 i=1 c st;local n=${#s};JSON_STRINGS=();[[ ${s:0:1} == '[' ]]||return 1;while ((i<n));do json_ws "$s" "$i";i=$JSON_I;if [[ ${s:i:1} == ']' ]];then ((i++));json_ws "$s" "$i";i=$JSON_I;((i==n));return;fi;[[ ${s:i:1} == '"' ]]||return 1;((i++));st=$i;while ((i<n));do c=${s:i:1};if [[ $c == "\\" ]];then ((i+=2));continue;fi;[[ $c == '"' ]]&&break;((i++));done;((i<n))||return 1;json_decode "${s:st:i-st}"||return 1;JSON_STRINGS+=("$JSON_DECODED");((i++));json_ws "$s" "$i";i=$JSON_I;c=${s:i:1};if [[ $c == ',' ]];then ((i++));json_ws "$s" "$i";i=$JSON_I;[[ ${s:i:1} == '"' ]]||return 1;continue;fi;if [[ $c == ']' ]];then ((i++));json_ws "$s" "$i";i=$JSON_I;((i==n));return;fi;return 1;done;return 1; }
+json_object_array(){ local s=$1 i=1 c st depth ins esc;local n=${#s};JSON_ITEMS=();[[ ${s:0:1} == '[' ]]||return 1;while ((i<n));do json_ws "$s" "$i";i=$JSON_I;if [[ ${s:i:1} == ']' ]];then ((i++));json_ws "$s" "$i";i=$JSON_I;((i==n));return;fi;[[ ${s:i:1} == '{' ]]||return 1;st=$i;depth=0;ins=0;esc=0;while ((i<n));do c=${s:i:1};if ((ins));then if ((esc));then esc=0;elif [[ $c == "\\" ]];then esc=1;elif [[ $c == '"' ]];then ins=0;fi;else case "$c" in '"')ins=1;;'{')((depth++));;'}')((depth--));if ((depth==0));then ((i++));break;fi;;esac;fi;((i++));done;((depth==0))||return 1;JSON_ITEMS+=("${s:st:i-st}");json_ws "$s" "$i";i=$JSON_I;c=${s:i:1};if [[ $c == ',' ]];then ((i++));json_ws "$s" "$i";i=$JSON_I;[[ ${s:i:1} == '{' ]]||return 1;continue;fi;if [[ $c == ']' ]];then ((i++));json_ws "$s" "$i";i=$JSON_I;((i==n));return;fi;return 1;done;return 1; }
+json_escape(){ local s=$1 o='' c h i=0;local n=${#s};while ((i<n));do c=${s:i:1};case "$c" in "\\")o+='\\';;'"')o+='\"';;$'\b')o+='\b';;$'\f')o+='\f';;$'\n')o+='\n';;$'\r')o+='\r';;$'\t')o+='\t';;*)if [[ $c == [[:cntrl:]] ]];then printf -v h '\\u%04x' "'$c";o+=$h;else o+=$c;fi;;esac;((i++));done;JSON_ESCAPED=$o; }
+spec_args(){ local s=$1;json_field_raw "$s" args||return 1;json_string_array "$JSON_RAW"||return 1;SPEC_ARGS=("${JSON_STRINGS[@]}"); }
+owners_info(){ local j=$1 it p a seen='|';OWNER_COUNT=0;OWNER_FIRST_PID='';OWNER_ALL_LOOPBACK=1;json_object_array "$j"||return 1;for it in "${JSON_ITEMS[@]}";do json_field_number "$it" pid||return 1;p=$JSON_NUMBER;json_field_string "$it" address||return 1;a=$JSON_STRING;[[ $a == 127.*||$a == ::1 ]]||OWNER_ALL_LOOPBACK=0;if [[ $seen != *"|$p|"* ]];then seen+="$p|";((OWNER_COUNT++));[[ -n $OWNER_FIRST_PID ]]||OWNER_FIRST_PID=$p;fi;done; }
+find_live_by_id(){ local id=$1 it;LIVE_MATCHES=();json_object_array "$live_specs"||return 1;for it in "${JSON_ITEMS[@]}";do json_field_string "$it" id||return 1;[[ $JSON_STRING == "$id" ]]&&LIVE_MATCHES+=("$it");done;return 0; }
 
 state_dir=${NALA_JOB_STATE_DIR:-}
 [[ -n "$state_dir" ]] || { printf 'The job state folder is unavailable.\n'; exit 2; }
@@ -43,7 +52,15 @@ else
   printf 'Minikube process identity inspection is not supported on this operating system.\n'
   exit 2
 fi
-if (( windows_mode )); then state_dir=$(cygpath -u "$state_dir"); fi
+jq_binary=$(type -P jq)
+if (( windows_mode )); then
+  state_dir=$(cygpath -u "$state_dir")
+  case "${jq_binary,,}" in
+    */chocolatey/bin/jq|*/chocolatey/bin/jq.exe)
+      jq_shim_target="${jq_binary%/*}/../lib/jq/tools/jq.exe"
+      [[ -x "$jq_shim_target" ]] && jq_binary=$jq_shim_target;;
+  esac
+fi
 mkdir -p "$state_dir" || { printf 'The Minikube job state folder could not be created.\n'; exit 2; }
 state_file="$state_dir/minikube-port-forwards.json"
 
@@ -52,6 +69,7 @@ $ErrorActionPreference='Stop'
 if([IntPtr]::Size -ne 8){[Console]::Error.WriteLine('64-bit PowerShell is required.');exit 2}
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -68,8 +86,10 @@ public static class NalaJobNative{
  [DllImport("kernel32.dll",SetLastError=true)]static extern bool TerminateProcess(IntPtr h,uint c);
  [DllImport("ntdll.dll")]static extern int NtQueryInformationProcess(IntPtr h,int c,out PBI b,int n,out int r);
  [DllImport("shell32.dll",CharSet=CharSet.Unicode)]static extern IntPtr CommandLineToArgvW(string s,out int n);
+ [DllImport("iphlpapi.dll",SetLastError=true)]static extern uint GetExtendedTcpTable(IntPtr t,ref int l,bool o,int f,int c,uint r);
  [DllImport("kernel32.dll")]static extern IntPtr LocalFree(IntPtr p);
  public sealed class I{public int pid;public long created;public string executable;public string workingDir; }
+ public sealed class O{public int pid;public string address; }
  static byte[] Read(IntPtr h,IntPtr p,int n){byte[] b=new byte[n];IntPtr r;if(!ReadProcessMemory(h,p,b,n,out r)||r.ToInt64()!=n)throw new InvalidOperationException();return b; }
  static IntPtr Add(IntPtr p,int n){return new IntPtr(checked(p.ToInt64()+n)); }
  public static bool SamePath(string a,string b){string x=Path.GetFullPath(a),y=Path.GetFullPath(b),xr=Path.GetPathRoot(x),yr=Path.GetPathRoot(y);if(!String.Equals(x,xr,StringComparison.OrdinalIgnoreCase))x=x.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);if(!String.Equals(y,yr,StringComparison.OrdinalIgnoreCase))y=y.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);return String.Equals(x,y,StringComparison.OrdinalIgnoreCase); }
@@ -77,6 +97,7 @@ public static class NalaJobNative{
  static IntPtr Open(int pid,bool kill){IntPtr h=OpenProcess(0x0400|0x0010|(kill?1u:0u),false,pid);if(h==IntPtr.Zero)throw new InvalidOperationException();return h; }
  public static I Info(int pid){IntPtr h=Open(pid,false);try{return Inspect(h,pid); }finally{CloseHandle(h); }}
  public static bool Stop(int pid,long created,string exe,string cwd){IntPtr h=Open(pid,true);try{I i=Inspect(h,pid);return i.created==created&&String.Equals(i.executable,exe,StringComparison.OrdinalIgnoreCase)&&SamePath(i.workingDir,cwd)&&TerminateProcess(h,1); }finally{CloseHandle(h); }}
+ public static O[] Owners(int port){var list=new List<O>();foreach(int af in new[]{2,23}){IntPtr buf=IntPtr.Zero;try{int len=0;uint r=GetExtendedTcpTable(buf,ref len,false,af,3,0);if(r!=122)throw new InvalidOperationException();buf=Marshal.AllocHGlobal(len);r=GetExtendedTcpTable(buf,ref len,false,af,3,0);if(r!=0)throw new InvalidOperationException();int n=Marshal.ReadInt32(buf);int size=af==2?24:56;for(int i=0;i<n;i++){IntPtr row=new IntPtr(buf.ToInt64()+4+i*size);int state=Marshal.ReadInt32(row,af==2?0:48);if(state!=2)continue;int p=Marshal.ReadInt32(row,af==2?8:20);p=((p&0xFF)<<8)|((p&0xFF00)>>8);if(p!=port)continue;int pid=Marshal.ReadInt32(row,af==2?20:52);byte[] b=new byte[af==2?4:16];Marshal.Copy(new IntPtr(row.ToInt64()+(af==2?4:0)),b,0,b.Length);list.Add(new O{pid=pid,address=new IPAddress(b).ToString()});}}finally{if(buf!=IntPtr.Zero)Marshal.FreeHGlobal(buf);}}return list.ToArray();}
  public static string[] Args(string s){int n;IntPtr p=CommandLineToArgvW(s,out n);if(p==IntPtr.Zero)throw new InvalidOperationException();try{string[] a=new string[n];for(int i=0;i<n;i++)a[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(p,i*IntPtr.Size));return a; }finally{LocalFree(p); }}
  public static bool Probe(int port,string address,bool mongo){using(TcpClient c=new TcpClient()){IAsyncResult a=c.BeginConnect(address,port,null,null);if(!a.AsyncWaitHandle.WaitOne(1500))return false;c.EndConnect(a);c.ReceiveTimeout=1500;c.SendTimeout=1500;return !mongo||Mongo(c); }}
   static bool Mongo(TcpClient c){byte[] d=new byte[31];BitConverter.GetBytes(31).CopyTo(d,0);int o=4;d[o++]=16;Encoding.ASCII.GetBytes("hello\0").CopyTo(d,o);o+=6;BitConverter.GetBytes(1).CopyTo(d,o);o+=4;d[o++]=2;Encoding.ASCII.GetBytes("$db\0").CopyTo(d,o);o+=4;BitConverter.GetBytes(6).CopyTo(d,o);o+=4;Encoding.ASCII.GetBytes("admin\0").CopyTo(d,o);d[30]=0;byte[] m=new byte[52];BitConverter.GetBytes(52).CopyTo(m,0);BitConverter.GetBytes(1).CopyTo(m,4);BitConverter.GetBytes(2013).CopyTo(m,12);d.CopyTo(m,21);NetworkStream s=c.GetStream();s.Write(m,0,m.Length);byte[] h=Exact(s,16);int size=BitConverter.ToInt32(h,0);if(size<21||size>65536||BitConverter.ToInt32(h,12)!=2013)return false;byte[] b=Exact(s,size-16);return b.Length>=10&&b[4]==0&&ReadOk(b,5,b.Length); }
@@ -87,7 +108,9 @@ public static class NalaJobNative{
 }
 '@
 function GetArgs($p){$a=@([NalaJobNative]::Args($p.CommandLine));if($a.Count -gt 0 -and [IO.Path]::GetFileName([string]$a[0]) -ieq [IO.Path]::GetFileName([string]$p.ExecutablePath)){$a=@($a|Select-Object -Skip 1)};return $a}
-function GetOwners($port){$a=@();try{$connections=@(Get-NetTCPConnection -State Listen -LocalPort ([int]$port) -ErrorAction Stop)}catch{if($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound,*'){return @()};throw};foreach($c in $connections){$a += [pscustomobject]@{pid=[int]$c.OwningProcess;address=[string]$c.LocalAddress}};return @($a|Sort-Object pid,address -Unique)}
+function GetOwners($port){$a=@();foreach($o in [NalaJobNative]::Owners([int]$port)){$a += [pscustomobject]@{pid=[int]$o.pid;address=[string]$o.address}};return @($a|Sort-Object pid,address -Unique)}
+$script:excludedRanges=$null
+function GetExcludedRanges(){if($null -ne $script:excludedRanges){return $script:excludedRanges};$known=$true;$ranges=@();foreach($family in @('ipv4','ipv6')){try{$out=@(& "$env:SystemRoot\System32\netsh.exe" int $family show excludedportrange protocol=tcp 2>$null);if($LASTEXITCODE -ne 0){$known=$false;continue};foreach($line in $out){if([string]$line -match '^\s*(\d+)\s+(\d+)(?:\s+\*)?\s*$'){$ranges+=[pscustomobject]@{start=[int]$Matches[1];end=[int]$Matches[2]}}}}catch{$known=$false}};$script:excludedRanges=[pscustomobject]@{known=$known;ranges=@($ranges)};return $script:excludedRanges}
 [Console]::Out.WriteLine('{"ready":true}');[Console]::Out.Flush()
 while($null -ne ($line=[Console]::In.ReadLine())){
  if([string]::IsNullOrWhiteSpace($line)){continue}
@@ -121,7 +144,7 @@ while($null -ne ($line=[Console]::In.ReadLine())){
   }
   'owners'{$response=ConvertTo-Json -InputObject @(GetOwners $r.port) -Compress -Depth 4}
   'probe'{$ok=$false;foreach($a in @($r.addresses)){try{if([NalaJobNative]::Probe([int]$r.localPort,[string]$a,([int]$r.remotePort -eq 27017))){$ok=$true;break}}catch{}};if($ok){$response='{"healthy":true}'}else{$response='{"healthy":false}'} }
-   'excluded-port'{$known=$true;$excluded=$false;foreach($family in @('ipv4','ipv6')){try{$ranges=@(& "$env:SystemRoot\System32\netsh.exe" int $family show excludedportrange protocol=tcp 2>$null);if($LASTEXITCODE -ne 0){$known=$false;continue};foreach($range in $ranges){if([string]$range -match '^\s*(\d+)\s+(\d+)(?:\s+\*)?\s*$' -and [int]$r.port -ge [int]$Matches[1] -and [int]$r.port -le [int]$Matches[2]){$excluded=$true}}}catch{$known=$false}};$response=ConvertTo-Json -InputObject ([pscustomobject]@{known=$known;excluded=$excluded}) -Compress}
+   'excluded-port'{$e=GetExcludedRanges;$excluded=$false;foreach($range in @($e.ranges)){if([int]$r.port -ge [int]$range.start -and [int]$r.port -le [int]$range.end){$excluded=$true}};$response=ConvertTo-Json -InputObject ([pscustomobject]@{known=[bool]$e.known;excluded=[bool]$excluded}) -Compress}
   'stop'{
    $owners=@(GetOwners $r.localPort);foreach($o in $owners){$ip=$null;if($o.pid -ne [int]$r.pid -or -not [Net.IPAddress]::TryParse($o.address,[ref]$ip) -or -not [Net.IPAddress]::IsLoopback($ip)){throw 'unsafe port owner'}}
    $p=Get-CimInstance Win32_Process -Filter "ProcessId=$($r.pid)";if($null -eq $p){throw 'process is missing'}
@@ -148,28 +171,23 @@ ps_request(){
 port_is_excluded(){
   local result status
   (( windows_mode ))||return 1
-  result=$(ps_request "$(jq -cn --argjson port "$1" '{action:"excluded-port",port:$port}')")||{ status=$?;return "$status"; }
-  jq -e 'type=="object" and .known==true and (.excluded|type=="boolean")' >/dev/null 2>&1<<<"$result"||return 2
-  jq -e '.excluded==true' >/dev/null 2>&1<<<"$result"
+  [[ "$1" =~ ^[0-9]+$ ]]||return 2
+  result=$(ps_request "{\"action\":\"excluded-port\",\"port\":$1}")||{ status=$?;return "$status"; }
+  case "$result" in
+    '{"known":true,"excluded":true}')return 0;;
+    '{"known":true,"excluded":false}')return 1;;
+    *)return 2;;
+  esac
 }
 ps_start(){
-  local encoded ready
-  encoded=$(printf '%s' "$ps_source"|iconv -f UTF-8 -t UTF-16LE|base64|tr -d '\r\n')||return 2
-  coproc NALA_PS_HELPER { MSYS2_ARG_CONV_EXCL='*' powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded" 2>/dev/null; }
-  ps_helper_pid=${NALA_PS_HELPER_PID:-}
-  ps_helper_in_fd=${NALA_PS_HELPER[1]-}
-  ps_helper_out_fd=${NALA_PS_HELPER[0]-}
+  local ready script_path
+  ps_script_file="$state_dir/ps-helper-$$.ps1";printf '%s\n' "$ps_source" > "$ps_script_file"||return 2;script_path=$(cygpath -m "$ps_script_file")||return 2
+  coproc NALA_PS_HELPER { MSYS2_ARG_CONV_EXCL='*' powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$script_path" 2>/dev/null; }
+  ps_helper_pid=${NALA_PS_HELPER_PID:-};ps_helper_in_fd=${NALA_PS_HELPER[1]-};ps_helper_out_fd=${NALA_PS_HELPER[0]-}
   [[ -n "$ps_helper_pid"&&-n "$ps_helper_in_fd"&&-n "$ps_helper_out_fd" ]]||return 2
-  IFS= read -r ready <&"$ps_helper_out_fd"||return 2
-  ready=${ready//$'\r'/}
-  [[ "$ready" == '{"ready":true}' ]]
+  IFS= read -r ready <&"$ps_helper_out_fd"||return 2;ready=${ready//$'\r'/};[[ "$ready" == '{"ready":true}' ]]
 }
-ps_shutdown(){
-  [[ -n "${ps_helper_pid:-}" ]]||return 0
-  printf '%s\n' '{"action":"exit"}' >&"$ps_helper_in_fd" 2>/dev/null||true
-  wait "$ps_helper_pid" 2>/dev/null||true
-  ps_helper_pid=''
-}
+ps_shutdown(){ if [[ -n "${ps_helper_pid:-}" ]];then printf '%s\n' '{"action":"exit"}' >&"$ps_helper_in_fd" 2>/dev/null||true;wait "$ps_helper_pid" 2>/dev/null||true;ps_helper_pid='';fi;if [[ -n "${ps_script_file:-}" ]];then rm -f -- "$ps_script_file" 2>/dev/null||true;ps_script_file='';fi; }
 if (( windows_mode ));then
   trap ps_shutdown EXIT
   ps_start||{ printf 'PowerShell process inspection could not be started safely.\n';exit 2; }
@@ -214,8 +232,8 @@ scan_forwards(){
 scan_port(){
   local port=$1 request
   if (( windows_mode ));then
-    request=$(jq -cn --arg p "$port" '{action:"scan-port",port:($p|tonumber)}')||return 2
-    ps_request "$request"
+    [[ "$port" =~ ^[0-9]+$ ]]||return 2
+    ps_request "{\"action\":\"scan-port\",\"port\":$port}"
   else
     scan_forwards
   fi
@@ -247,7 +265,7 @@ unix_port_owners(){
 same_path(){ local a=${1//\\//} b=${2//\\//};a=$(printf '%s' "$a"|tr '[:upper:]' '[:lower:]');b=$(printf '%s' "$b"|tr '[:upper:]' '[:lower:]');[[ "${a%/}" == "${b%/}" ]]; }
 
 parse_addresses(){
-  local value=$1 address x y z
+  local value=$1 address x y z sep
   local -a parts seen
   IFS=',' read -r -a parts <<< "$value";parsed_addresses=();seen=()
   for address in "${parts[@]}";do
@@ -258,31 +276,14 @@ parse_addresses(){
       [[ " ${seen[*]} " == *" $address "* ]]|| { parsed_addresses+=("$address");seen+=("$address"); }
     else return 1;fi
   done
-  ((${#parsed_addresses[@]}>0))
+  ((${#parsed_addresses[@]}>0))||return 1
+  parsed_addr_json='[';sep=''
+  for address in "${parsed_addresses[@]}";do parsed_addr_json+="$sep\"$address\"";sep=',';done
+  parsed_addr_json+=']'
 }
-valid_resource(){ local v=$1 slash;slash=$(printf '%s' "$1"|tr -cd '/');[[ -n "$v"&&"$v" != -*&&"$v" != *..*&&"$v" =~ ^[a-zA-Z0-9._/-]+$&&"$slash" != */*/* ]]; }
-duration_seconds(){
-  local value=$1 seconds
-  [[ "$value" == 0 ]]&&{ printf '0';return 0; }
-  seconds=$(jq -nr --arg value "$value" '
-    def unit_seconds($unit):
-      if $unit == "ns" then 0.000000001
-      elif $unit == "us" or $unit == "µs" or $unit == "μs" then 0.000001
-      elif $unit == "ms" then 0.001
-      elif $unit == "s" then 1
-      elif $unit == "m" then 60
-      elif $unit == "h" then 3600
-      else error("invalid duration unit") end;
-    ([$value | match("([0-9]+([.][0-9]+)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h)"; "g") |
-      {length: .length, seconds: ((.captures[0].string | tonumber) * unit_seconds(.captures[2].string))}]) as $parts
-    | if ($parts | length) == 0 or ([$parts[].length] | add) != ($value | length)
-      then error("invalid duration")
-      else (($parts | map(.seconds) | add) | ceil)
-      end
-  ' 2>/dev/null) || return 1
-  [[ "$seconds" =~ ^[0-9]+$ ]]||return 1
-  printf '%s' "$seconds"
-}
+valid_resource(){ local v=$1 slash;slash=${v//[^\/]/};[[ -n "$v"&&"$v" != -*&&"$v" != *..*&&"$v" =~ ^[a-zA-Z0-9._/-]+$&&"$slash" != */*/* ]]; }
+declare -A duration_seconds_cache=()
+duration_seconds(){ local value=$1 seconds;if [[ -n "${duration_seconds_cache[$value]+x}" ]];then DVAL=${duration_seconds_cache[$value]};return;fi;[[ $value == 0 ]]&&{ duration_seconds_cache[$value]=0;DVAL=0;return;};seconds=$(jq -nr --arg value "$value" 'def u($x):if $x=="ns" then 1e-9 elif $x=="us" or $x=="µs" or $x=="μs" then 1e-6 elif $x=="ms" then 1e-3 elif $x=="s" then 1 elif $x=="m" then 60 elif $x=="h" then 3600 else error end;([$value|match("([0-9]+([.][0-9]+)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h)";"g")|{length:.length,seconds:((.captures[0].string|tonumber)*u(.captures[2].string))}]) as $p|if ($p|length)==0 or ([$p[].length]|add)!=($value|length) then error else (($p|map(.seconds)|add)|ceil) end' 2>/dev/null)||return 1;[[ $seconds =~ ^[0-9]+$ ]]||return 1;duration_seconds_cache[$value]=$seconds;DVAL=$seconds; }
 
 parse_args(){
   local -n args_ref=$1
@@ -314,10 +315,9 @@ parse_args(){
   elif [[ "$map" =~ ^[0-9]{1,5}$ ]];then parsed_lp=$map;parsed_rp=$map
   else return 1;fi
   ((parsed_lp>=1&&parsed_lp<=65535&&parsed_rp>=1&&parsed_rp<=65535))||return 1
-  parsed_pod_running_timeout_seconds=$(duration_seconds "$parsed_pod_running_timeout")||return 1
+  duration_seconds "$parsed_pod_running_timeout"||return 1;parsed_pod_running_timeout_seconds=$DVAL
   ((parsed_pod_running_timeout_seconds<=540))||return 1
   parse_addresses "$addr"||return 1
-  parsed_addr_json=$(printf '%s\n' "${parsed_addresses[@]}"|jq -R .|jq -cs .)
 }
 
 declare -A spec_cluster_identity_cache=()
@@ -420,17 +420,24 @@ healthy_replacement(){
 }
 
 make_spec(){
-  local exe=$1 cwd=$2 args_json=$3 id;local -a a
-  mapfile -t a < <(jq -r '.[]'<<<"$args_json");parse_args a||return 1
-  local exe_id=$exe cwd_id=$cwd
+  local exe=$1 cwd=$2 args_json=$3 exe_id cwd_id e c inner id efield cfield idfield sep arg paths
+  local -a a
+  json_string_array "$args_json"||return 1
+  a=("${JSON_STRINGS[@]}");parse_args a||return 1
+  args_json='[';sep=''
+  for arg in "${JSON_STRINGS[@]}";do json_escape "$arg";args_json+="$sep\"$JSON_ESCAPED\"";sep=',';done
+  args_json+=']'
+  exe_id=$exe;cwd_id=$cwd
   if (( windows_mode ));then
-    exe_id=$(cygpath -am "$exe")||return 1
-    cwd_id=$(cygpath -am "$cwd")||return 1
+    paths=$(cygpath -am "$exe" "$cwd")||return 1
+    exe_id=${paths%%$'\n'*};cwd_id=${paths#*$'\n'};cwd_id=${cwd_id%%$'\r'*}
     exe_id=${exe_id,,};cwd_id=${cwd_id,,}
     if [[ "$cwd_id" != [a-z]:/ ]];then while [[ "$cwd_id" == */ ]];do cwd_id=${cwd_id%/};done;fi
   fi
-  id=$(jq -cn --arg e "$exe_id" --arg c "$cwd_id" --argjson a "$args_json" '[$e,$c,$a]|@json')
-  jq -cn --arg id "$id" --arg e "$exe" --arg c "$cwd" --argjson a "$args_json" --argjson lp "$parsed_lp" --argjson rp "$parsed_rp" --argjson add "$parsed_addr_json" '{id:$id,executable:$e,workingDir:$c,args:$a,localPort:$lp,remotePort:$rp,addresses:$add}'
+  json_escape "$exe_id";e=$JSON_ESCAPED;json_escape "$cwd_id";c=$JSON_ESCAPED
+  inner="[\"$e\",\"$c\",$args_json]";json_escape "$inner";id="\"$JSON_ESCAPED\""
+  json_escape "$exe";efield=$JSON_ESCAPED;json_escape "$cwd";cfield=$JSON_ESCAPED;json_escape "$id";idfield=$JSON_ESCAPED
+  printf -v MADE '{"id":"%s","executable":"%s","workingDir":"%s","args":%s,"localPort":%s,"remotePort":%s,"addresses":%s}' "$idfield" "$efield" "$cfield" "$args_json" "$parsed_lp" "$parsed_rp" "$parsed_addr_json"
 }
 
 reassignment_port_min=30000
@@ -471,24 +478,42 @@ reassign_spec_local_port(){
   ((index>=0))||return 1
   [[ "$new_port" =~ ^[0-9]{1,5}$ ]]&&((new_port>=reassignment_port_min&&new_port<=reassignment_port_max))||return 1
   args_json=$(jq -cn --argjson args "$(jq -c '.args'<<<"$spec")" --argjson index "$index" --arg mapping "${new_port}:${parsed_rp}" '$args|.[$index]=$mapping')||return 1
-  new_spec=$(make_spec "$(jq -r '.executable'<<<"$spec")" "$(jq -r '.workingDir'<<<"$spec")" "$args_json")||return 1
+  make_spec "$(jq -r '.executable'<<<"$spec")" "$(jq -r '.workingDir'<<<"$spec")" "$args_json"||return 1;new_spec=$MADE
   old_id=$(jq -r '.recoveredFrom // .id'<<<"$spec")||return 1
   jq -cn --argjson spec "$new_spec" --arg old "$old_id" '$spec+{recoveredFrom:$old}'
 }
 discover(){
-  local data=$1 item spec;live='[]'
-  jq -e '((.items|type)=="array") and ((.errors|type)=="array")' >/dev/null 2>&1<<<"$data"||return 2
-  if (( $(jq '.errors|length'<<<"$data")>0 ));then printf 'A kubectl port-forward process could not be verified safely.\n';return 2;fi
-  while IFS= read -r item;do
+  local data=$1 item spec exe cwd args_raw pid created items_raw errors_raw live_item
+  local -a items
+  live='[]'
+  json_field_raw "$data" items||return 2;items_raw=$JSON_RAW
+  json_field_raw "$data" errors||return 2;errors_raw=$JSON_RAW
+  [[ ${items_raw:0:1} == '['&&${errors_raw:0:1} == '[' ]]||return 2
+  json_string_array "$errors_raw"||return 2
+  if ((${#JSON_STRINGS[@]}>0));then printf 'A kubectl port-forward process could not be verified safely.\n';return 2;fi
+  json_object_array "$items_raw"||return 2
+  items=("${JSON_ITEMS[@]}")
+  for item in "${items[@]}";do
     [[ -n "$item" ]]||continue
-    spec=$(make_spec "$(jq -r '.executable'<<<"$item")" "$(jq -r '.workingDir'<<<"$item")" "$(jq -c '.args'<<<"$item")")|| { printf 'A port-forward command has unsupported options and was left untouched.\n';return 2; }
-    live=$(jq -cn --argjson l "$live" --argjson s "$spec" --argjson p "$(jq -r '.pid'<<<"$item")" --argjson c "$(jq -r '.created'<<<"$item")" '$l+[$s+{pid:$p,createTime:$c}]')
-  done<<<"$(jq -c '.items[]'<<<"$data")"
+    json_field_string "$item" executable|| { printf 'A port-forward command has unsupported options and was left untouched.\n';return 2; };exe=$JSON_STRING
+    json_field_string "$item" workingDir|| { printf 'A port-forward command has unsupported options and was left untouched.\n';return 2; };cwd=$JSON_STRING
+    json_field_raw "$item" args|| { printf 'A port-forward command has unsupported options and was left untouched.\n';return 2; };args_raw=$JSON_RAW
+    json_field_number "$item" pid||return 2;pid=$JSON_NUMBER
+    json_field_number "$item" created||return 2;created=$JSON_NUMBER
+    make_spec "$exe" "$cwd" "$args_raw"|| { printf 'A port-forward command has unsupported options and was left untouched.\n';return 2; };spec=$MADE
+    live_item="${spec%\}},\"pid\":$pid,\"createTime\":$created}"
+    if [[ $live == '[]' ]];then live="[$live_item]";else live="${live%]},${live_item}]";fi
+  done
 }
-owners(){ if (( windows_mode ));then ps_request "$(jq -cn --arg p "$1" '{action:"owners",port:($p|tonumber)}')";else unix_port_owners "$1";fi; }
+owners(){ if (( windows_mode ));then [[ "$1" =~ ^[0-9]+$ ]]||return 2;ps_request "{\"action\":\"owners\",\"port\":$1}";else unix_port_owners "$1";fi; }
 probe(){
-  local s=$1 result address port remote;port=$(jq -r '.localPort'<<<"$s");remote=$(jq -r '.remotePort'<<<"$s")
-  if (( windows_mode ));then result=$(ps_request "$(jq -cn --argjson s "$s" '{action:"probe",localPort:$s.localPort,remotePort:$s.remotePort,addresses:$s.addresses}')")||return 2;jq -e '.healthy==true' >/dev/null 2>&1<<<"$result";return $?;fi
+  local s=$1 result address port remote lp rp add
+  if (( windows_mode ));then
+    json_field_number "$s" localPort||return 2;lp=$JSON_NUMBER;json_field_number "$s" remotePort||return 2;rp=$JSON_NUMBER;json_field_raw "$s" addresses||return 2;add=$JSON_RAW
+    result=$(ps_request "{\"action\":\"probe\",\"localPort\":$lp,\"remotePort\":$rp,\"addresses\":$add}")||return 2
+    [[ "$result" == '{"healthy":true}' ]];return $?
+  fi
+  json_field_number "$s" localPort||return 2;port=$JSON_NUMBER;json_field_number "$s" remotePort||return 2;remote=$JSON_NUMBER
   for address in $(jq -r '.addresses[]'<<<"$s");do
     if (( remote==27017 ));then
       command -v python3 >/dev/null 2>&1||return 2
@@ -574,14 +599,16 @@ stop_exact(){
   kill "$pid"
 }
 valid_spec(){
-  local s=$1 exe cwd args lp rp addr; jq -e 'type=="object" and (.id|type=="string") and (.executable|type=="string") and (.workingDir|type=="string") and (.args|type=="array" and length>0) and (.localPort|type=="number" and .>=1 and .<=65535) and (.remotePort|type=="number" and .>=1 and .<=65535) and (.addresses|type=="array" and length>0) and ((.recoveredFrom? // "")|type=="string")' >/dev/null 2>&1<<<"$s"||return 1
-  exe=$(jq -r '.executable'<<<"$s");cwd=$(jq -r '.workingDir'<<<"$s");args=$(jq -c '.args'<<<"$s")
-  local exe_base=${exe##*/};exe_base=${exe_base##*\\}
+  local s=$1 exe cwd args lp rp addr exe_base;local -a a
+  json_field_string "$s" executable||return 1;exe=$JSON_STRING;json_field_string "$s" workingDir||return 1;cwd=$JSON_STRING
+  json_field_raw "$s" args||return 1;args=$JSON_RAW;json_field_number "$s" localPort||return 1;lp=$JSON_NUMBER
+  json_field_number "$s" remotePort||return 1;rp=$JSON_NUMBER;json_field_raw "$s" addresses||return 1;addr=$JSON_RAW
+  exe_base=${exe##*/};exe_base=${exe_base##*\\}
   if (( windows_mode ));then [[ "$exe" =~ ^[A-Za-z]:[\\\\/]&&"$cwd" =~ ^[A-Za-z]:[\\\\/] ]]||return 1
   else [[ "$exe" == /*&&"$cwd" == /* ]];fi
   [[ "$exe_base" == kubectl.exe || "$exe_base" == kubectl ]]||return 1
-  local -a a;mapfile -t a < <(jq -r '.[]'<<<"$args");parse_args a||return 1
-  lp=$(jq -r '.localPort'<<<"$s");rp=$(jq -r '.remotePort'<<<"$s");addr=$(jq -c '.addresses'<<<"$s")
+  json_string_array "$args"||return 1;a=("${JSON_STRINGS[@]}")
+  parse_args a||return 1
   [[ "$lp" == "$parsed_lp"&&"$rp" == "$parsed_rp"&&"$addr" == "$parsed_addr_json" ]]
 }
 path_to_bash(){ if (( windows_mode ));then cygpath -u "$1";else printf '%s' "$1";fi; }
@@ -656,7 +683,7 @@ resolve_missing_kubeconfig(){
   done
   rebuilt_json=$(printf '%s\n' "${rebuilt[@]}"|jq -R .|jq -cs .)||return 1
   old_id=$(jq -r '.recoveredFrom // .id'<<<"$s")
-  new_spec=$(make_spec "$(jq -r '.executable'<<<"$s")" "$(jq -r '.workingDir'<<<"$s")" "$rebuilt_json")||return 1
+  make_spec "$(jq -r '.executable'<<<"$s")" "$(jq -r '.workingDir'<<<"$s")" "$rebuilt_json"||return 1;new_spec=$MADE
   jq -cn --argjson spec "$new_spec" --arg old "$old_id" '$spec+{recoveredFrom:$old}'
 }
 save_state(){ local data=$1 tmp="$state_file.tmp.$$";printf '%s\n' "$data">"$tmp"&&chmod 600 "$tmp" 2>/dev/null||return 1;mv -f "$tmp" "$state_file"; }
@@ -688,7 +715,7 @@ if [[ -f "$jobs_file" ]];then
   while IFS= read -r legacy;do
     [[ -n "$legacy" ]]||continue
     valid_spec "$legacy"|| { printf 'An older saved port-forward definition is unsafe.\n';exit 2; }
-    rebuilt=$(make_spec "$(jq -r '.executable'<<<"$legacy")" "$(jq -r '.workingDir'<<<"$legacy")" "$(jq -c '.args'<<<"$legacy")")|| { printf 'An older saved port-forward command could not be converted safely.\n';exit 2; }
+    make_spec "$(jq -r '.executable'<<<"$legacy")" "$(jq -r '.workingDir'<<<"$legacy")" "$(jq -c '.args'<<<"$legacy")"|| { printf 'An older saved port-forward command could not be converted safely.\n';exit 2; };rebuilt=$MADE
     [[ "$(jq -r '.localPort'<<<"$legacy")" == "$(jq -r '.localPort'<<<"$rebuilt")" && "$(jq -r '.remotePort'<<<"$legacy")" == "$(jq -r '.remotePort'<<<"$rebuilt")" && "$(jq -c '.addresses'<<<"$legacy")" == "$(jq -c '.addresses'<<<"$rebuilt")" ]]|| { printf 'An older saved port-forward mapping did not match its command.\n';exit 2; }
     legacy_specs=$(jq -cn --argjson all "$legacy_specs" --argjson spec "$rebuilt" '$all+[$spec]')||exit 2
   done<<<"$(jq -c '.[]'<<<"$legacy_raw")"
@@ -704,48 +731,51 @@ live_only=$(jq -cn --argjson s "$saved" --argjson l "$live_only" '[ $l[] | . as 
 specs=$(jq -cn --argjson s "$saved" --argjson l "$live_only" '[$s[],$l[]]|unique_by(.id)|sort_by(.localPort)')
 (( $(jq 'length'<<<"$specs")<=128 ))|| { printf 'More than 128 kubectl port-forwards were discovered; no process was changed.\n';exit 2; }
 retired_lines=();retired_specs='[]';replacement_failures='[]'
-while IFS= read -r spec;do
+json_object_array "$specs"||exit 2;retire_items=("${JSON_ITEMS[@]}")
+for spec in "${retire_items[@]}";do
   [[ -n "$spec" ]]||continue
-  port=$(jq -r '.localPort'<<<"$spec");remote=$(jq -r '.remotePort'<<<"$spec")
+  json_field_number "$spec" localPort||exit 2;port=$JSON_NUMBER
+  json_field_number "$spec" remotePort||exit 2;remote=$JSON_NUMBER
   if port_is_excluded "$port";then
     if healthy_replacement "$spec" "$port";then
-      mapping_args=();mapfile -t mapping_args < <(jq -r '.args[]'<<<"$spec")
-      if parse_args mapping_args;then
-        replacement_port=$(jq -r '.localPort'<<<"$healthy_replacement_result")
+      if spec_args "$spec"&&parse_args SPEC_ARGS;then
+        json_field_number "$healthy_replacement_result" localPort||exit 2;replacement_port=$JSON_NUMBER
         retired_lines+=("$(jq -cn --arg name "$parsed_resource" --argjson port "$port" --argjson remote "$remote" --argjson replacement "$replacement_port" '{name:$name,port:$port,remote:$remote,replacement:$replacement}')")
         continue
       fi
     else
-      replacement_failures=$(jq -cn --argjson old "$replacement_failures" --arg id "$(jq -r '.id'<<<"$spec")" --arg reason "$healthy_replacement_reason" '$old+[{id:$id,reason:$reason}]')||exit 2
+      json_field_string "$spec" id||exit 2;failure_id=$JSON_STRING
+      replacement_failures=$(jq -cn --argjson old "$replacement_failures" --arg id "$failure_id" --arg reason "$healthy_replacement_reason" '$old+[{id:$id,reason:$reason}]')||exit 2
     fi
   fi
-  retired_specs=$(jq -cn --argjson all "$retired_specs" --argjson spec "$spec" '$all+[$spec]')||exit 2
-done<<<"$(jq -c '.[]'<<<"$specs")"
+  if [[ $retired_specs == '[]' ]];then retired_specs="[$spec]";else retired_specs="${retired_specs%]},$spec]";fi
+done
 specs=$retired_specs
-dupe_ports=$(jq -c '[group_by(.localPort)[]|select(length>1)|.[0].localPort]'<<<"$specs")||exit 2
+dupe_ports=$(jq -r '[group_by(.localPort)[]|select(length>1)|.[0].localPort]|join(" ")'<<<"$specs")||exit 2
 if (( ! windows_mode ))&&! command -v python3 >/dev/null 2>&1&&jq -e 'any(.[];.remotePort==27017)' >/dev/null 2>&1<<<"$specs";then printf 'python3 is required to verify MongoDB port-forwards on this operating system.\n';exit 2;fi
 healthy_count=0;restarted_count=0;unavailable_count=0;retired_count=${#retired_lines[@]}
 save_state "$specs"|| { printf 'Minikube job state could not be saved.\n';exit 2; }
 if [[ "$(jq 'length'<<<"$specs")" == 0 ]];then printf 'No eligible kubectl port-forwards are currently configured.\n';exit 0;fi
 
-while IFS= read -r spec;do
+json_object_array "$specs"||exit 2;main_items=("${JSON_ITEMS[@]}")
+for spec in "${main_items[@]}";do
   [[ -n "$spec" ]]||continue
-  id=$(jq -r '.id'<<<"$spec");port=$(jq -r '.localPort'<<<"$spec");remote=$(jq -r '.remotePort'<<<"$spec")
+  id='';json_field_string "$spec" id&&id=$JSON_STRING
+  port='';json_field_number "$spec" localPort&&port=$JSON_NUMBER
+  remote='';json_field_number "$spec" remotePort&&remote=$JSON_NUMBER
   reassigned_from=''
-  mapping_args=();mapfile -t mapping_args < <(jq -r '.args[]'<<<"$spec")
-  if ! parse_args mapping_args;then report_mapping 'unknown forward' "$port" "$remote" 'NOT HEALTHY' 'saved command could not be parsed';unavailable_count=$((unavailable_count+1));continue;fi
+  if ! spec_args "$spec"||! parse_args SPEC_ARGS;then report_mapping 'unknown forward' "$port" "$remote" 'NOT HEALTHY' 'saved command could not be parsed';unavailable_count=$((unavailable_count+1));continue;fi
   forward_name=$parsed_resource
-  if jq -e --argjson port "$port" 'any(.[]; . == $port)' >/dev/null 2>&1<<<"$dupe_ports";then report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'conflicting local-port mappings';unavailable_count=$((unavailable_count+1));continue;fi
-  recovered_from=$(jq -r '.recoveredFrom // empty'<<<"$spec")
-  matches=$(jq -c --arg id "$id" '[.[]|select(.id==$id)]'<<<"$live_specs");mc=$(jq 'length'<<<"$matches")
+  if [[ " $dupe_ports " == *" $port "* ]];then report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'conflicting local-port mappings';unavailable_count=$((unavailable_count+1));continue;fi
+  recovered_from='';json_field_string "$spec" recoveredFrom&&recovered_from=$JSON_STRING
+  find_live_by_id "$id"||exit 2;mc=${#LIVE_MATCHES[@]};current='';((mc==1))&&current=${LIVE_MATCHES[0]}
   os=$(owners "$port")|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'local port owner could not be inspected';unavailable_count=$((unavailable_count+1));continue; }
-  jq -e 'type=="array" and all(.[];(.pid|type=="number") and (.address|type=="string"))' >/dev/null 2>&1<<<"$os"|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'local port owner identity is invalid';unavailable_count=$((unavailable_count+1));continue; }
-  oc=$(jq '[.[].pid]|unique|length'<<<"$os")
-  current='';if ((mc==1));then current=$(jq -c '.[0]'<<<"$matches");fi
+  owners_info "$os"|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'local port owner identity is invalid';unavailable_count=$((unavailable_count+1));continue; }
+  oc=$OWNER_COUNT
   if ((oc>0));then
-    owner_pid=$(jq -r '.[0].pid'<<<"$os")
+    owner_pid=$OWNER_FIRST_PID
     exact_owner=0
-    if ((mc==1))&&[[ "$(jq -r '.pid'<<<"$current")" == "$owner_pid" ]];then exact_owner=1;fi
+    if ((mc==1))&&json_field_number "$current" pid&&[[ "$JSON_NUMBER" == "$owner_pid" ]];then exact_owner=1;fi
     if ((exact_owner));then
       if probe "$spec";then report_mapping "$forward_name" "$port" "$remote" 'HEALTHY';healthy_count=$((healthy_count+1));continue;fi
       report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'matching kubectl owner did not respond; left untouched';unavailable_count=$((unavailable_count+1));continue
@@ -756,7 +786,7 @@ while IFS= read -r spec;do
         report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'matching kubectl owner did not respond; left untouched';unavailable_count=$((unavailable_count+1));continue
       fi
       conflict_reason='different process owns the port; left untouched'
-      if jq -e 'any(.[];(.address|test("^(127\\.|::1$)"))|not)' >/dev/null 2>&1<<<"$os";then conflict_reason='non-loopback owner left untouched'
+      if ((!OWNER_ALL_LOOPBACK));then conflict_reason='non-loopback owner left untouched'
       elif ((oc>1));then conflict_reason='multiple local owners left untouched';fi
       if ((mc==0));then
         replacement_port=$(find_reassignment_port "$port");replacement_status=$?
@@ -792,13 +822,14 @@ while IFS= read -r spec;do
     fi
     report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'saved kubeconfig could not be resolved safely';unavailable_count=$((unavailable_count+1));continue
   fi
-  launch_id=$(jq -r '.id'<<<"$launch_spec")
+  launch_id='';json_field_string "$launch_spec" id&&launch_id=$JSON_STRING
   if [[ "$launch_id" == "$id" ]]&&((mc==1&&oc==1))&&probe "$launch_spec";then report_mapping "$forward_name" "$port" "$remote" 'HEALTHY';healthy_count=$((healthy_count+1));continue;fi
   if ((mc==1));then stop_exact "$current" "$spec"|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'process identity changed; left untouched';unavailable_count=$((unavailable_count+1));continue; };fi
-  free=0;owners_error=0;for _ in {1..50};do os=$(owners "$port")|| { owners_error=1;break; };if [[ "$(jq '[.[].pid]|unique|length'<<<"$os")" == 0 ]];then free=1;break;fi;sleep .1;done
+  free=0;owners_error=0;for _ in {1..50};do os=$(owners "$port")|| { owners_error=1;break; };owners_info "$os"|| { owners_error=1;break; };if ((OWNER_COUNT==0));then free=1;break;fi;sleep .1;done
   if ((owners_error));then report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'local port could not be rechecked';unavailable_count=$((unavailable_count+1));continue;fi
   if ((!free));then report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'local port is still occupied';unavailable_count=$((unavailable_count+1));continue;fi
-  exe=$(path_to_bash "$(jq -r '.executable'<<<"$launch_spec")");cwd=$(path_to_bash "$(jq -r '.workingDir'<<<"$launch_spec")");mapfile -t args < <(jq -r '.args[]'<<<"$launch_spec")
+  exe='';cwd='';json_field_string "$launch_spec" executable&&exe=$(path_to_bash "$JSON_STRING");json_field_string "$launch_spec" workingDir&&cwd=$(path_to_bash "$JSON_STRING")
+  spec_args "$launch_spec"&&args=("${SPEC_ARGS[@]}")||args=()
   parse_args args|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'saved kubectl command is unsupported';unavailable_count=$((unavailable_count+1));continue; }
   pod_running_timeout_seconds=$parsed_pod_running_timeout_seconds
   [[ -x "$exe"&&-d "$cwd"&&${#args[@]} -gt 0 ]]|| { report_mapping "$forward_name" "$port" "$remote" 'NOT HEALTHY' 'saved command or working directory is unavailable';unavailable_count=$((unavailable_count+1));continue; }
@@ -810,11 +841,11 @@ while IFS= read -r spec;do
   ready_deadline=$((SECONDS+pod_running_timeout_seconds+5))
   while ((SECONDS<ready_deadline));do
     data=$(scan_port "$port")||break;discover "$data"||break
-    found=$(jq -c --arg id "$launch_id" '[.[]|select(.id==$id)]'<<<"$live");fc=$(jq 'length'<<<"$found")
+    find_live_by_id "$launch_id"||break;fc=${#LIVE_MATCHES[@]}
     if ((fc==1));then
-      started=$(jq -c '.[0]'<<<"$found");printf 'NALA_SCRIPT_CHILD:%s\n' "$(jq -r '.pid'<<<"$started")"
-      os=$(owners "$port")||break
-      if jq -e --argjson p "$(jq -r '.pid'<<<"$started")" 'type=="array" and length>0 and all(.[];.pid==$p and ((.address|startswith("127.")) or .address=="::1"))' >/dev/null 2>&1<<<"$os"&&probe "$launch_spec";then ready=1;break;fi
+      started=${LIVE_MATCHES[0]};json_field_number "$started" pid||break;started_pid=$JSON_NUMBER;printf 'NALA_SCRIPT_CHILD:%s\n' "$started_pid"
+      os=$(owners "$port")||break;owners_info "$os"||break
+      if ((OWNER_COUNT==1&&OWNER_ALL_LOOPBACK))&&[[ "$OWNER_FIRST_PID" == "$started_pid" ]]&&probe "$launch_spec";then ready=1;break;fi
     elif ((fc>1));then break;fi
     sleep .25
   done
@@ -824,7 +855,7 @@ while IFS= read -r spec;do
   report_mapping "$forward_name" "$port" "$remote" 'HEALTHY' 'restarted'
   healthy_count=$((healthy_count+1))
   restarted_count=$((restarted_count+1))
-done<<<"$(jq -c '.[]'<<<"$specs")"
+done
 for retired in "${retired_lines[@]}";do
   report_replaced_mapping "$(jq -r '.name'<<<"$retired")" "$(jq -r '.port'<<<"$retired")" "$(jq -r '.remote'<<<"$retired")" "$(jq -r '.replacement'<<<"$retired")"
 done
