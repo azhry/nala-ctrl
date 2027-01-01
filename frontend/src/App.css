@@ -192,6 +192,7 @@
 .branch-select:focus-visible { outline:2px solid #829e86; outline-offset:2px; }
 .branch-control-actions { display:flex; justify-content:flex-end; gap:8px; }
 .branch-switch-button,.branch-sync-button { min-width:130px; white-space:nowrap; }
+.branch-both-sync-button { width:100%; min-width:0; line-height:1.35; white-space:normal; }
 .branch-switch-button:disabled,.branch-sync-button:disabled,.branch-retry-button:disabled { opacity:1; cursor:not-allowed; }
 .branch-message { min-height:15px; margin:0; color:var(--ink-muted); font-size:10px; line-height:1.5; overflow-wrap:anywhere; }
 .branch-message-error { color:#8b4f3e; }

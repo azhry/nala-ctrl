@@ -82,6 +82,10 @@ export function SwitchProjectGitBranch(arg1, arg2) {
   return window['go']['main']['ProjectManager']['SwitchProjectGitBranch'](arg1, arg2);
 }
 
+export function SyncProjectGitBranchesWithLatestMain(arg1) {
+  return window['go']['main']['ProjectManager']['SyncProjectGitBranchesWithLatestMain'](arg1);
+}
+
 export function SyncProjectGitWithMain(arg1) {
   return window['go']['main']['ProjectManager']['SyncProjectGitWithMain'](arg1);
 }
