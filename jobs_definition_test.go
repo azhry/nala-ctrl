@@ -249,6 +249,7 @@ func TestKnownLegacyJobScriptHashesRemainRegistered(t *testing.T) {
 			"d1e8ac1dba42d084922ed251004906a30b06f473964990fa81ba60ca1c2aea4b",
 			"a273aa93dbb1311c2cdc68e3bcb93e13d690016e7891bceb3f2fdc5032476164",
 			"f1494ffe4db3f075cc9a7bf4b767dfd046fe7ce8bd0e017c5f7d4dda9e8dedcb",
+			"a5e4529db15b6e59d09e9281bbf50f9b209bcd07bbcb040efd5c45fb90875ccd",
 		},
 		"openchamber-free-usage": {"222b2543c00873d06151af835c9b52655601cb82badbb5fc0f28030f986224b0"},
 	}
@@ -284,6 +285,25 @@ func TestMinikubePortForwardJobSkipsExternalPortConflicts(t *testing.T) {
 	}
 	if strings.Contains(script, `conflicting saved mappings; no process was changed.`) {
 		t.Fatal("a per-port mapping conflict must not abort the entire recovery job")
+	}
+}
+
+func TestMinikubePortForwardJobAvoidsSlowPreflightChecks(t *testing.T) {
+	script := embeddedStarterJobScript("minikube-port-forwards.sh")
+	if len(script) > jobScriptByteLimit {
+		t.Fatalf("Minikube port-forward script is %d bytes, limit is %d", len(script), jobScriptByteLimit)
+	}
+	for _, fragment := range []string{
+		`jq_binary=$(type -P jq)`,
+		`ps_script_file="$state_dir/ps-helper-$$.ps1"`,
+		`GetExtendedTcpTable`,
+		`GetExcludedRanges`,
+		`json_field_number`,
+		`owners_info`,
+	} {
+		if !strings.Contains(script, fragment) {
+			t.Errorf("Minikube port-forward optimization must include %q", fragment)
+		}
 	}
 }
 

@@ -18,7 +18,8 @@
         "5f5967c09b7298d11283493400413332629e323ca1832f8f4a787ee6fc47e1b4",
         "d1e8ac1dba42d084922ed251004906a30b06f473964990fa81ba60ca1c2aea4b",
         "a273aa93dbb1311c2cdc68e3bcb93e13d690016e7891bceb3f2fdc5032476164",
-        "f1494ffe4db3f075cc9a7bf4b767dfd046fe7ce8bd0e017c5f7d4dda9e8dedcb"
+        "f1494ffe4db3f075cc9a7bf4b767dfd046fe7ce8bd0e017c5f7d4dda9e8dedcb",
+        "a5e4529db15b6e59d09e9281bbf50f9b209bcd07bbcb040efd5c45fb90875ccd"
       ],
       "schedule": { "intervalMinutes": 60, "offsetMinutes": 0 }
     },
